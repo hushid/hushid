@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.11](https://github.com/hushid/hushid/compare/hushid-v0.1.10...hushid-v0.1.11) (2026-12-02)
+
+
+### Bug Fixes
+
+* restore a tool argument split when choices share a tool index ([#295](https://github.com/hushid/hushid/issues/295)) ([e486351](https://github.com/hushid/hushid/commit/e4863517e56f76cb2fb07c6a5ad030a6eb89bf43))
+
 ## [0.1.10](https://github.com/hushid/hushid/compare/hushid-v0.1.9...hushid-v0.1.10) (2026-11-26)
 
 
