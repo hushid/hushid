@@ -9,6 +9,7 @@
 //! Content values and `function` argument fragments inside streamed
 //! `delta` objects are joined first, so a token split across those
 //! values is restored, including a split across more than two events.
+//! Argument fragments stay in one stream per choice and tool index.
 //! The status reason is kept, so a rate limit
 //! stays `429 Too Many Requests`. A reply
 //! that quotes `h1_secret` keeps that mark and still restores other tokens.
@@ -102,7 +103,8 @@ fn event_stream(content_type: &str) -> bool {
 /// `h` or `h1` stays with the next values in the same stream while those
 /// values are still the start of a token. Content for one choice index
 /// is one stream. A missing choice index stays the single content stream.
-/// Each `tool_calls` index is another. The held pieces return to their own
+/// Tool arguments are one stream for each choice and tool index. A missing
+/// choice keeps the tool index alone. The held pieces return to their own
 /// events when a later value in that stream does not continue the token.
 fn reassemble_streamed_deltas(body: &str, vault: &Vault) -> String {
     let slots = streamed_delta_contents(body);
@@ -245,7 +247,7 @@ struct DeltaContent {
     raw_start: usize,
     raw_end: usize,
     decoded: String,
-    /// `content`, or `arguments:<tool index>` when the tool call names one.
+    /// `content` or `arguments`, with the choice and tool index when named.
     lane: String,
 }
 
@@ -256,6 +258,7 @@ fn streamed_delta_contents(body: &str) -> Vec<DeltaContent> {
     let mut in_string = false;
     let mut choice_index: Option<u64> = None;
     let mut untagged_content: Vec<usize> = Vec::new();
+    let mut untagged_arguments: Vec<usize> = Vec::new();
     while index < bytes.len() {
         let byte = bytes[index];
         if in_string {
@@ -272,6 +275,7 @@ fn streamed_delta_contents(body: &str) -> Vec<DeltaContent> {
         if byte == b'\n' {
             choice_index = None;
             untagged_content.clear();
+            untagged_arguments.clear();
             index += 1;
             continue;
         }
@@ -285,6 +289,9 @@ fn streamed_delta_contents(body: &str) -> Vec<DeltaContent> {
                         choice_index = Some(value);
                         for slot in untagged_content.drain(..) {
                             slots[slot].lane = format!("content:{value}");
+                        }
+                        for slot in untagged_arguments.drain(..) {
+                            slots[slot].lane = include_choice(&slots[slot].lane, value);
                         }
                         index = end;
                         continue;
@@ -303,10 +310,15 @@ fn streamed_delta_contents(body: &str) -> Vec<DeltaContent> {
                             for (offset, slot) in found.iter().enumerate() {
                                 if slot.lane == "content" {
                                     untagged_content.push(base + offset);
+                                } else if slot.lane == "arguments"
+                                    || slot.lane.starts_with("arguments:")
+                                {
+                                    untagged_arguments.push(base + offset);
                                 }
                             }
                         } else {
                             untagged_content.clear();
+                            untagged_arguments.clear();
                         }
                         slots.extend(found);
                         choice_index = None;
@@ -390,11 +402,16 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
                                 None => "content".to_string(),
                             }
                         } else {
-                            arguments_lane(&tool_indexes, depth)
+                            let tool = tool_indexes
+                                .iter()
+                                .rev()
+                                .find(|(at, _)| *at < depth)
+                                .map(|(_, index)| *index);
+                            if tool.is_none() {
+                                untagged.push((found.len(), depth));
+                            }
+                            argument_lane(choice, tool)
                         };
-                        if lane == "arguments" {
-                            untagged.push((found.len(), depth));
-                        }
                         found.push(DeltaContent {
                             raw_start: value_at,
                             raw_end,
@@ -424,7 +441,7 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
             for (slot, key_depth) in untagged.drain(..) {
                 if key_depth > closing {
                     if let Some(value) = index_here {
-                        found[slot].lane = format!("arguments:{value}");
+                        found[slot].lane = argument_lane(choice, Some(value));
                     }
                 } else {
                     kept.push((slot, key_depth));
@@ -441,10 +458,21 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
     (found, index)
 }
 
-fn arguments_lane(tool_indexes: &[(i32, u64)], depth: i32) -> String {
-    match tool_indexes.iter().rev().find(|(at, _)| *at < depth) {
-        Some((_, index)) => format!("arguments:{index}"),
-        None => "arguments".to_string(),
+/// A choice with no tool index ends in `:` so it does not share a lane
+/// with a tool index that has no choice.
+fn argument_lane(choice: Option<u64>, tool: Option<u64>) -> String {
+    match (choice, tool) {
+        (Some(choice), Some(tool)) => format!("arguments:{choice}:{tool}"),
+        (Some(choice), None) => format!("arguments:{choice}:"),
+        (None, Some(tool)) => format!("arguments:{tool}"),
+        (None, None) => "arguments".to_string(),
+    }
+}
+
+fn include_choice(lane: &str, choice: u64) -> String {
+    match lane.strip_prefix("arguments:") {
+        Some(tool) => format!("arguments:{choice}:{tool}"),
+        None => format!("arguments:{choice}:"),
     }
 }
 
@@ -2698,6 +2726,44 @@ mod coverage_edges {
         )
     }
 
+    fn sse_choice_arguments(choice: u64, tool: u64, text: &str) -> String {
+        let encoded = encode_json_string(text);
+        format!(
+            "data: {{\"choices\":[{{\"index\":{choice},\"delta\":{{\"tool_calls\":[{{\"index\":{tool},\"function\":{{\"arguments\":{encoded}}}}}]}}}}]}}\n\n"
+        )
+    }
+
+    fn sse_choice_arguments_index_after(choice: u64, tool: u64, text: &str) -> String {
+        let encoded = encode_json_string(text);
+        format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{tool},\"function\":{{\"arguments\":{encoded}}}}}]}}}},\"index\":{choice}}}]}}\n\n"
+        )
+    }
+
+    fn sse_choice_arguments_tool_index_after(choice: u64, tool: u64, text: &str) -> String {
+        let encoded = encode_json_string(text);
+        format!(
+            "data: {{\"choices\":[{{\"index\":{choice},\"delta\":{{\"tool_calls\":[{{\"function\":{{\"arguments\":{encoded}}},\"index\":{tool}}}]}}}}]}}\n\n"
+        )
+    }
+
+    fn assert_choice_argument_split(event: impl Fn(u64, u64, &str) -> String) {
+        let mut vault = Vault::new();
+        let (token, _) =
+            hushid::shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        assert!(token.starts_with("h1_email_"), "{token}");
+        let cut = "h1_".len();
+        let mut body = event(0, 0, &token[..cut]);
+        body.push_str(&event(1, 0, "hello"));
+        body.push_str(&event(0, 0, &token[cut..]));
+        body.push_str("data: [DONE]\n\n");
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        let restored = restore_chat(&joined, &vault).expect(&joined);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(restored.contains("hello"), "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
     #[test]
     fn a_tool_index_after_arguments_still_joins_the_token() {
         let mut vault = Vault::new();
@@ -2733,6 +2799,21 @@ mod coverage_edges {
         assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
         assert!(restored.contains("bob"), "{restored}");
         assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_tool_argument_token_stays_whole_when_another_choice_reuses_the_tool_index() {
+        assert_choice_argument_split(sse_choice_arguments);
+    }
+
+    #[test]
+    fn a_choice_index_after_the_delta_keeps_each_tool_argument_stream() {
+        assert_choice_argument_split(sse_choice_arguments_index_after);
+    }
+
+    #[test]
+    fn a_tool_index_after_arguments_stays_with_its_choice() {
+        assert_choice_argument_split(sse_choice_arguments_tool_index_after);
     }
 
     fn sse_choice_content_index_after(index: u64, text: &str) -> String {
