@@ -3,8 +3,11 @@
 //! The session id arrives on `X-Hushid-Session`. Message strings use the
 //! same vault rules as the library. The clear request is not written beside
 //! the vault file. The upstream may be `http` or `https`. A URL with no
-//! port uses 80 or 443. A query string stays on the chat path, and a
-//! fragment is dropped. A restored body keeps the upstream status and the
+//! port uses 80 or 443. The proxy posts to `/v1/chat/completions` on
+//! that host. A path that already ends in `/v1/chat/completions` is
+//! kept. A path that ends in `/v1` gets `/chat/completions`. Any other
+//! path gets `/v1/chat/completions` appended. A query string stays on
+//! the chat path, and a fragment is dropped. A restored body keeps the upstream status and the
 //! upstream content type. An event stream stays `text/event-stream`.
 //! Content values and `function` argument fragments inside streamed
 //! `delta` objects are joined first, so a token split across those
