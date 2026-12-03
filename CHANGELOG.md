@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.14](https://github.com/hushid/hushid/compare/hushid-v0.1.13...hushid-v0.1.14) (2026-12-03)
+
+
+### Bug Fixes
+
+* hold an omitted stream choice until the reply settles ([#318](https://github.com/hushid/hushid/issues/318)) ([e1ed5cf](https://github.com/hushid/hushid/commit/e1ed5cfa32b1393f816c613ec06465540ff6aed6)), closes [#317](https://github.com/hushid/hushid/issues/317)
+
 ## [0.1.13](https://github.com/hushid/hushid/compare/hushid-v0.1.12...hushid-v0.1.13) (2026-12-03)
 
 
