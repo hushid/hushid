@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.13](https://github.com/hushid/hushid/compare/hushid-v0.1.12...hushid-v0.1.13) (2026-12-03)
+
+
+### Bug Fixes
+
+* restore a streamed token on one choice ([#312](https://github.com/hushid/hushid/issues/312)) ([5d42a69](https://github.com/hushid/hushid/commit/5d42a69699caf2c4d1c12bf0b8741ee915e3d9f3)), closes [#307](https://github.com/hushid/hushid/issues/307) [#308](https://github.com/hushid/hushid/issues/308) [#309](https://github.com/hushid/hushid/issues/309)
+* restore streamed tokens in content, tools, thinking, and audio ([#316](https://github.com/hushid/hushid/issues/316)) ([60a8d30](https://github.com/hushid/hushid/commit/60a8d3086ed599f9c8f27ce9195000861a905a50))
+
 ## [0.1.12](https://github.com/hushid/hushid/compare/hushid-v0.1.11...hushid-v0.1.12) (2026-12-03)
 
 
