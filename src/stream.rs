@@ -152,6 +152,15 @@ pub enum StreamField {
     Arguments,
 }
 
+/// One open lane, restored on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlushedLane {
+    pub field: StreamField,
+    pub choice: Option<u64>,
+    pub tool: Option<u64>,
+    pub text: String,
+}
+
 /// One already-decoded stream fragment.
 ///
 /// `choice` and `tool` are the indexes that fragment named. A missing
@@ -175,11 +184,11 @@ struct LaneKey {
 /// Joins streamed fragments that belong to one choice, and to one tool
 /// call when the fragment is arguments.
 ///
-/// Content, reasoning, and refusal are separate. A later arguments
-/// fragment that names only the tool index continues the one choice that
-/// already used that tool. Two choices leave it on the tool index alone.
-/// A newline in the original event is the caller's problem: pass the
-/// choice that belonged to the fragment.
+/// Content, reasoning, and refusal are separate. A fragment that omits
+/// the choice belongs to the only choice in the reply, including when
+/// that choice is named on a later fragment. Two choices leave the
+/// fragment on its own. A newline in the original event is the caller's
+/// problem: pass the choice that belonged to the fragment.
 ///
 /// [`StreamLanes::push_restore`] is for a live display. It returns text
 /// to append. A hold returns empty, and the chunk that finishes a token
@@ -202,7 +211,17 @@ impl StreamLanes {
     /// token returns the restored value. A chunk that does not continue
     /// returns the released hold plus that chunk.
     pub fn push_restore(&mut self, delta: StreamDelta<'_>, vault: &Vault) -> String {
+        let before = sole_choice(&self.seen);
         self.seen.push((delta.field, delta.choice, delta.tool));
+        let after = sole_choice(&self.seen);
+        if let (None, Some(choice)) = (before, after) {
+            for (key, _) in &mut self.holds {
+                if key.choice.is_none() {
+                    key.choice = Some(choice);
+                }
+            }
+            coalesce_holds(&mut self.holds);
+        }
         let key = lane_key(&self.seen, self.seen.len() - 1);
         let pending = take_pending(&mut self.holds, key);
         let next = delta.text;
@@ -233,14 +252,39 @@ impl StreamLanes {
         out
     }
 
-    /// Restores whatever a live display still holds.
+    /// Restores the one open lane.
+    ///
+    /// When more than one lane is open this returns empty and leaves them.
+    /// [`StreamLanes::finish_lanes`] returns each lane with its choice.
     pub fn finish_restore(&mut self, vault: &Vault) -> String {
-        let mut out = String::new();
-        for (_, pending) in &mut self.holds {
+        let open = self
+            .holds
+            .iter()
+            .filter(|(_, pending)| !pending.is_empty())
+            .count();
+        if open > 1 {
+            return String::new();
+        }
+        self.finish_lanes(vault)
+            .into_iter()
+            .next()
+            .map(|lane| lane.text)
+            .unwrap_or_default()
+    }
+
+    /// Restores every open lane. Two choices are not concatenated.
+    pub fn finish_lanes(&mut self, vault: &Vault) -> Vec<FlushedLane> {
+        let mut out = Vec::new();
+        for (key, pending) in &mut self.holds {
             if pending.is_empty() {
                 continue;
             }
-            out.push_str(&vault.restore_display(pending));
+            out.push(FlushedLane {
+                field: key.field,
+                choice: key.choice,
+                tool: key.tool,
+                text: vault.restore_display(pending),
+            });
             pending.clear();
         }
         self.seen.clear();
@@ -300,48 +344,44 @@ fn fresh_restore(chunk: &str, vault: &Vault) -> (String, String) {
     (piece, held.finish())
 }
 
-fn lane_key(parts: &[(StreamField, Option<u64>, Option<u64>)], index: usize) -> LaneKey {
-    let (field, choice, tool) = parts[index];
-    if field == StreamField::Arguments {
-        if let (None, Some(tool_index)) = (choice, tool) {
-            let mut found: Option<u64> = None;
-            for (earlier_field, earlier_choice, earlier_tool) in &parts[..index] {
-                if *earlier_field != StreamField::Arguments {
-                    continue;
-                }
-                let (Some(earlier_choice), Some(earlier_tool)) = (*earlier_choice, *earlier_tool)
-                else {
-                    continue;
-                };
-                if earlier_tool != tool_index {
-                    continue;
-                }
-                if let Some(existing) = found {
-                    if existing != earlier_choice {
-                        return LaneKey {
-                            field,
-                            choice,
-                            tool,
-                        };
-                    }
-                } else {
-                    found = Some(earlier_choice);
-                }
-            }
-            if let Some(only) = found {
-                return LaneKey {
-                    field,
-                    choice: Some(only),
-                    tool: Some(tool_index),
-                };
-            }
+fn sole_choice(parts: &[(StreamField, Option<u64>, Option<u64>)]) -> Option<u64> {
+    let mut found: Option<u64> = None;
+    for (_, choice, _) in parts {
+        let Some(choice) = *choice else {
+            continue;
+        };
+        match found {
+            None => found = Some(choice),
+            Some(existing) if existing != choice => return None,
+            _ => {}
         }
     }
+    found
+}
+
+fn lane_key(parts: &[(StreamField, Option<u64>, Option<u64>)], index: usize) -> LaneKey {
+    let (field, choice, tool) = parts[index];
+    let choice = match choice {
+        Some(choice) => Some(choice),
+        None => sole_choice(parts),
+    };
     LaneKey {
         field,
         choice,
         tool,
     }
+}
+
+fn coalesce_holds(holds: &mut Vec<(LaneKey, String)>) {
+    let mut merged: Vec<(LaneKey, String)> = Vec::new();
+    for (key, pending) in holds.drain(..) {
+        if let Some((_, existing)) = merged.iter_mut().find(|(lane, _)| *lane == key) {
+            existing.push_str(&pending);
+        } else {
+            merged.push((key, pending));
+        }
+    }
+    *holds = merged;
 }
 
 fn join_lane(deltas: &[StreamDelta<'_>], indexes: &[usize], vault: &Vault) -> Vec<String> {
@@ -538,5 +578,215 @@ mod rest_edges {
             lanes.push_restore(delta(StreamField::Content, Some(0), None, &tail), &vault);
         assert_eq!(restored, "ada@example.com");
         assert!(lanes.finish_restore(&vault).is_empty());
+    }
+
+    fn prefix(token: &str) -> &str {
+        let end = "h1_email_".len();
+        assert!(token.starts_with("h1_email_"), "{token}");
+        &token[..end]
+    }
+
+    #[test]
+    fn finish_restore_keeps_each_open_choice() {
+        let mut vault = Vault::new();
+        let (ada, _) = shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let (bob, _) = shield_text(&mut vault, &Glossary::empty(), "bob@example.com").unwrap();
+        let ada_head = prefix(&ada).to_string();
+        let bob_head = prefix(&bob).to_string();
+        let mut lanes = StreamLanes::new();
+        let first = lanes.push_restore(
+            delta(StreamField::Content, Some(0), None, &ada_head),
+            &vault,
+        );
+        let second = lanes.push_restore(
+            delta(StreamField::Content, Some(1), None, &bob_head),
+            &vault,
+        );
+        assert!(first.is_empty(), "{first}");
+        assert!(second.is_empty(), "{second}");
+        let glued = format!("{ada_head}{bob_head}");
+        let done = lanes.finish_restore(&vault);
+        assert_ne!(done, glued);
+        assert!(!done.contains(&glued), "{done}");
+        let flushed = lanes.finish_lanes(&vault);
+        assert_eq!(flushed.len(), 2, "{flushed:?}");
+        assert_eq!(flushed[0].field, StreamField::Content);
+        assert_eq!(flushed[0].choice, Some(0));
+        assert_eq!(flushed[0].text, ada_head);
+        assert_eq!(flushed[1].field, StreamField::Content);
+        assert_eq!(flushed[1].choice, Some(1));
+        assert_eq!(flushed[1].text, bob_head);
+    }
+
+    #[test]
+    fn finish_restore_keeps_content_and_reasoning_apart() {
+        let mut vault = Vault::new();
+        let (ada, _) = shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let (bob, _) = shield_text(&mut vault, &Glossary::empty(), "bob@example.com").unwrap();
+        let ada_head = prefix(&ada).to_string();
+        let bob_head = prefix(&bob).to_string();
+        let mut lanes = StreamLanes::new();
+        assert!(lanes
+            .push_restore(
+                delta(StreamField::Content, Some(0), None, &ada_head),
+                &vault,
+            )
+            .is_empty());
+        assert!(lanes
+            .push_restore(
+                delta(StreamField::Reasoning, Some(0), None, &bob_head),
+                &vault,
+            )
+            .is_empty());
+        let done = lanes.finish_restore(&vault);
+        assert!(!done.contains(&format!("{ada_head}{bob_head}")), "{done}");
+        let flushed = lanes.finish_lanes(&vault);
+        assert_eq!(flushed.len(), 2, "{flushed:?}");
+        assert_eq!(flushed[0].field, StreamField::Content);
+        assert_eq!(flushed[1].field, StreamField::Reasoning);
+        assert_eq!(flushed[0].text, ada_head);
+        assert_eq!(flushed[1].text, bob_head);
+    }
+
+    #[test]
+    fn finish_restore_keeps_two_tool_indexes_apart() {
+        let mut vault = Vault::new();
+        let (ada, _) = shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let (bob, _) = shield_text(&mut vault, &Glossary::empty(), "bob@example.com").unwrap();
+        let ada_head = prefix(&ada).to_string();
+        let bob_head = prefix(&bob).to_string();
+        let mut lanes = StreamLanes::new();
+        assert!(lanes
+            .push_restore(
+                delta(StreamField::Arguments, Some(0), Some(0), &ada_head),
+                &vault,
+            )
+            .is_empty());
+        assert!(lanes
+            .push_restore(
+                delta(StreamField::Arguments, Some(0), Some(1), &bob_head),
+                &vault,
+            )
+            .is_empty());
+        assert!(lanes.finish_restore(&vault).is_empty());
+        let flushed = lanes.finish_lanes(&vault);
+        assert_eq!(flushed.len(), 2, "{flushed:?}");
+        assert_eq!(flushed[0].tool, Some(0));
+        assert_eq!(flushed[1].tool, Some(1));
+        assert_eq!(flushed[0].text, ada_head);
+        assert_eq!(flushed[1].text, bob_head);
+    }
+
+    #[test]
+    fn one_open_lane_still_flushes_its_prefix() {
+        let mut vault = Vault::new();
+        let (ada, _) = shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let ada_head = prefix(&ada).to_string();
+        let mut lanes = StreamLanes::new();
+        assert!(lanes
+            .push_restore(
+                delta(StreamField::Content, Some(0), None, &ada_head),
+                &vault
+            )
+            .is_empty());
+        assert_eq!(lanes.finish_restore(&vault), ada_head);
+        assert!(lanes.finish_lanes(&vault).is_empty());
+    }
+
+    #[test]
+    fn a_missing_choice_joins_the_only_choice() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_parts(&mut vault);
+        for (first_choice, second_choice) in [(None, Some(0u64)), (Some(0), None)] {
+            for field in [
+                StreamField::Content,
+                StreamField::Reasoning,
+                StreamField::Refusal,
+            ] {
+                let pieces = StreamLanes::reassemble(
+                    &[
+                        delta(field, first_choice, None, &head),
+                        delta(field, second_choice, None, &tail),
+                    ],
+                    &vault,
+                );
+                assert!(
+                    pieces.join("").contains("ada@example.com"),
+                    "{field:?} {first_choice:?} {second_choice:?} {pieces:?}"
+                );
+            }
+        }
+        let pieces = StreamLanes::reassemble(
+            &[
+                delta(StreamField::Arguments, None, Some(0), &head),
+                delta(StreamField::Arguments, Some(0), Some(0), &tail),
+            ],
+            &vault,
+        );
+        assert_eq!(pieces[1], "ada@example.com", "{pieces:?}");
+    }
+
+    #[test]
+    fn two_choices_leave_an_untagged_fragment_on_its_own() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_parts(&mut vault);
+        let pieces = StreamLanes::reassemble(
+            &[
+                delta(StreamField::Content, Some(0), None, &head),
+                delta(StreamField::Content, Some(1), None, "hello"),
+                delta(StreamField::Content, None, None, &tail),
+            ],
+            &vault,
+        );
+        assert!(!pieces.join("").contains("ada@example.com"), "{pieces:?}");
+        assert!(pieces.join("").contains(&head), "{pieces:?}");
+        assert!(pieces.join("").contains(&tail), "{pieces:?}");
+    }
+
+    #[test]
+    fn a_different_tool_index_does_not_take_the_only_choice_tail() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_parts(&mut vault);
+        let pieces = StreamLanes::reassemble(
+            &[
+                delta(StreamField::Arguments, None, Some(0), &head),
+                delta(StreamField::Arguments, Some(0), Some(1), &tail),
+            ],
+            &vault,
+        );
+        assert!(!pieces.join("").contains("ada@example.com"), "{pieces:?}");
+    }
+
+    #[test]
+    fn a_full_token_followed_by_a_new_prefix_restores_both() {
+        let mut vault = Vault::new();
+        let (ada, _) = shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let (bob, _) = shield_text(&mut vault, &Glossary::empty(), "bob@example.com").unwrap();
+        let cut = "h1_email_".len();
+        let pieces = StreamLanes::reassemble(
+            &[
+                delta(StreamField::Content, Some(0), None, &ada),
+                delta(StreamField::Content, Some(0), None, &bob[..cut]),
+                delta(StreamField::Content, Some(0), None, &bob[cut..]),
+            ],
+            &vault,
+        );
+        let joined = pieces.join("");
+        assert!(joined.contains("ada@example.com"), "{pieces:?}");
+        assert!(joined.contains("bob@example.com"), "{pieces:?}");
+        assert!(!joined.contains("h1_email_"), "{pieces:?}");
+    }
+
+    #[test]
+    fn push_restore_joins_a_prefix_when_the_later_event_names_the_only_choice() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_parts(&mut vault);
+        let mut lanes = StreamLanes::new();
+        assert!(lanes
+            .push_restore(delta(StreamField::Content, None, None, &head), &vault)
+            .is_empty());
+        let restored =
+            lanes.push_restore(delta(StreamField::Content, Some(0), None, &tail), &vault);
+        assert_eq!(restored, "ada@example.com");
     }
 }
