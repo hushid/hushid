@@ -190,9 +190,11 @@ struct LaneKey {
 /// fragment on its own. A newline in the original event is the caller's
 /// problem: pass the choice that belonged to the fragment.
 ///
-/// [`StreamLanes::push_restore`] is for a live display. It returns text
-/// to append. A hold returns empty, and the chunk that finishes a token
-/// returns the restored value. [`StreamLanes::reassemble`] is for a
+/// [`StreamLanes::push_restore`] is for a live display. It appends text
+/// that can no longer join another lane. A fragment that might still
+/// join the only choice, or the only tool, returns empty.
+/// [`StreamLanes::finish_restore`] emits that join when the stream ends
+/// with one open lane. [`StreamLanes::reassemble`] is for a
 /// caller that still has every fragment. A fragment that does not
 /// continue a token stays in its own string. One fragment is returned
 /// unchanged. The vault file format is not involved.
@@ -212,9 +214,14 @@ impl StreamLanes {
         Self::default()
     }
 
-    /// Text to append. A hold returns empty. The chunk that finishes a
-    /// token returns the restored value. A chunk that does not continue
-    /// returns the released hold plus that chunk.
+    /// Text to append when it can no longer join another lane.
+    ///
+    /// A fragment that might still join the only choice, or the only
+    /// tool, returns empty. [`StreamLanes::finish_restore`] emits that
+    /// join when the stream ends with one open lane. On a lane that is
+    /// already settled, a hold returns empty, the chunk that finishes
+    /// a token returns the restored value, and a chunk that does not
+    /// continue returns the released hold plus that chunk.
     pub fn push_restore(&mut self, delta: StreamDelta<'_>, vault: &Vault) -> String {
         self.seen.push((delta.field, delta.choice, delta.tool));
         let key = LaneKey {
