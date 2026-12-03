@@ -329,6 +329,12 @@ fn every_listed_tool_judges_its_sink() {
 }
 
 #[test]
+fn wait_and_kill_background_are_local_reads() {
+    assert_eq!(classify("wait_background", false), Sink::LocalRead);
+    assert_eq!(classify("kill_background", false), Sink::LocalRead);
+}
+
+#[test]
 fn bline_builtin_tools_are_in_the_judge_list() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bline");
     let dir = root.join("crates/bline-tools/src/builtin");
