@@ -113,12 +113,18 @@ fn event_stream(content_type: &str) -> bool {
 /// When two choices are present, a fragment that omits the choice stays
 /// on its own. Fragments that all omit the choice stay one stream.
 /// Tool arguments for one choice and one tool index are one stream.
-/// `reasoning` and `reasoning_content` share one join. `refusal`, and a
-/// `text` part inside a content array, are their own joins. A `text`
-/// value inside `reasoning_details` joins with other text values for
-/// that choice, and a `summary` value joins with other summary values.
-/// Those two do not finish each other or a `reasoning` value, and a
-/// reasoning value does not finish a content token. The held pieces
+/// `reasoning`, `reasoning_content`, and `thinking` share one join.
+/// `refusal` is its own join. A string in a content, reasoning, or
+/// refusal array joins that field. A part object, and a `content`
+/// object, join when the body is `text`, `content`, or `output_text`.
+/// A `text` value inside `reasoning_details` joins with other text
+/// values for that choice, whether that value sits in an array element
+/// or in an object, and a `summary` value joins with other summary
+/// values. Those two do not finish each other, a `reasoning` value, a
+/// content token, or a tool argument. `delta.audio.transcript` joins
+/// for that choice and stays apart from content, reasoning, refusal,
+/// and tool arguments. The base64 `data` field stays as written. The
+/// held pieces
 /// return to their own events when a later value in that stream does
 /// not continue the token.
 fn reassemble_streamed_deltas(body: &str, vault: &Vault) -> String {
@@ -158,6 +164,7 @@ fn slot_delta(slot: &DeltaContent) -> StreamDelta<'_> {
 /// and use a reserved tool index so they do not finish each other.
 const REASONING_TEXT_LANE: u64 = u64::MAX;
 const REASONING_SUMMARY_LANE: u64 = u64::MAX - 1;
+const TRANSCRIPT_LANE: u64 = u64::MAX - 2;
 
 fn parse_lane(lane: &str) -> (StreamField, Option<u64>, Option<u64>) {
     if let Some(rest) = lane.strip_prefix("arguments") {
@@ -177,6 +184,7 @@ fn parse_lane(lane: &str) -> (StreamField, Option<u64>, Option<u64>) {
         "reasoning" => (StreamField::Reasoning, None),
         "reasoning_text" => (StreamField::Reasoning, Some(REASONING_TEXT_LANE)),
         "reasoning_summary" => (StreamField::Reasoning, Some(REASONING_SUMMARY_LANE)),
+        "transcript" => (StreamField::Content, Some(TRANSCRIPT_LANE)),
         "refusal" => (StreamField::Refusal, None),
         _ => (StreamField::Content, None),
     };
@@ -280,6 +288,7 @@ fn streamed_delta_contents(body: &str) -> Vec<DeltaContent> {
                                             | "reasoning_text"
                                             | "reasoning_summary"
                                             | "refusal"
+                                            | "transcript"
                                     ) {
                                         frame.untagged_content.push(base + offset);
                                     } else if slot.lane == "arguments"
@@ -312,11 +321,19 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
     let mut in_string = false;
     let mut found = Vec::new();
     let mut tool_indexes: Vec<(i32, u64)> = Vec::new();
-    // Depth of a `delta.content` array, so its `text` parts share the content lane.
+    // Depth of a `delta.content` array or object, so its text parts share
+    // the content lane. Reasoning and refusal arrays of strings use the
+    // same shape for their own lanes.
     let mut content_array: Option<i32> = None;
-    // Depth of a `reasoning_details` array. Its `text` and `summary` values
-    // are reasoning lanes, and they do not share one lane.
+    let mut content_object: Option<i32> = None;
+    let mut reasoning_array: Option<i32> = None;
+    let mut refusal_array: Option<i32> = None;
+    // Depth of a `reasoning_details` array or object. Its `text` and
+    // `summary` values are reasoning lanes, and they do not share one lane.
     let mut details_array: Option<i32> = None;
+    let mut details_object: Option<i32> = None;
+    // Depth of a `delta.audio` object. Only `transcript` is restored.
+    let mut audio_object: Option<i32> = None;
     // Arguments seen before `"index"` in the same tool call.
     let mut untagged: Vec<(usize, i32)> = Vec::new();
     while index < bytes.len() {
@@ -336,6 +353,38 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
             continue;
         }
         if byte == b'"' {
+            // A string element of one of these arrays is the part itself.
+            // An object in that array is one level deeper, so its keys
+            // are not taken as array elements.
+            let array_lane = if content_array == Some(depth) {
+                Some("content")
+            } else if reasoning_array == Some(depth) {
+                Some("reasoning")
+            } else if refusal_array == Some(depth) {
+                Some("refusal")
+            } else {
+                None
+            };
+            if let Some(name) = array_lane {
+                let Some(raw_end) = quoted_string_end(body, index) else {
+                    return (found, index);
+                };
+                let Ok(decoded) = decode_json_string(&body[index + 1..raw_end - 1]) else {
+                    return (found, index);
+                };
+                let lane = match choice {
+                    Some(n) => format!("{name}:{n}"),
+                    None => name.to_string(),
+                };
+                found.push(DeltaContent {
+                    raw_start: index,
+                    raw_end,
+                    decoded,
+                    lane,
+                });
+                index = raw_end;
+                continue;
+            }
             let index_key: &[u8] = br#""index""#;
             if depth > 1 && bytes[index..].starts_with(index_key) {
                 let after = skip_ascii_ws(body, index + index_key.len());
@@ -355,10 +404,19 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
             let reasoning: &[u8] = br#""reasoning""#;
             let refusal: &[u8] = br#""refusal""#;
             let text_key: &[u8] = br#""text""#;
+            let output_text_key: &[u8] = br#""output_text""#;
             let summary_key: &[u8] = br#""summary""#;
             let arguments: &[u8] = br#""arguments""#;
-            let in_content_part = content_array.is_some_and(|array_depth| depth == array_depth + 1);
-            let in_details = details_array.is_some_and(|array_depth| depth == array_depth + 1);
+            let thinking: &[u8] = br#""thinking""#;
+            let audio: &[u8] = br#""audio""#;
+            let transcript_key: &[u8] = br#""transcript""#;
+            // Array elements sit one level under the array. Object keys
+            // sit at the object depth itself.
+            let in_content_part = content_array.is_some_and(|array_depth| depth == array_depth + 1)
+                || content_object == Some(depth);
+            let in_details = details_array.is_some_and(|array_depth| depth == array_depth + 1)
+                || details_object == Some(depth);
+            let in_audio = audio_object == Some(depth);
             // The byte slice is the key that was present. The name is the lane.
             let matched: Option<(&[u8], Option<&str>)> =
                 if depth == 1 && bytes[index..].starts_with(content) {
@@ -369,8 +427,18 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
                     Some((reasoning_details, None))
                 } else if depth == 1 && bytes[index..].starts_with(reasoning) {
                     Some((reasoning, Some("reasoning")))
+                } else if depth == 1 && bytes[index..].starts_with(thinking) {
+                    Some((thinking, Some("reasoning")))
+                } else if depth == 1 && bytes[index..].starts_with(audio) {
+                    Some((audio, None))
                 } else if depth == 1 && bytes[index..].starts_with(refusal) {
                     Some((refusal, Some("refusal")))
+                } else if in_audio && bytes[index..].starts_with(transcript_key) {
+                    Some((transcript_key, Some("transcript")))
+                } else if in_content_part && bytes[index..].starts_with(output_text_key) {
+                    Some((output_text_key, Some("content")))
+                } else if in_content_part && bytes[index..].starts_with(content) {
+                    Some((content, Some("content")))
                 } else if in_content_part && bytes[index..].starts_with(text_key) {
                     Some((text_key, Some("content")))
                 } else if in_details && bytes[index..].starts_with(text_key) {
@@ -391,12 +459,40 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
                         index = value_at;
                         continue;
                     }
+                    if key == content && bytes.get(value_at) == Some(&b'{') {
+                        content_object = Some(depth + 1);
+                        index = value_at;
+                        continue;
+                    }
+                    if key == reasoning && bytes.get(value_at) == Some(&b'[') {
+                        reasoning_array = Some(depth + 1);
+                        index = value_at;
+                        continue;
+                    }
+                    if key == refusal && bytes.get(value_at) == Some(&b'[') {
+                        refusal_array = Some(depth + 1);
+                        index = value_at;
+                        continue;
+                    }
                     if key == reasoning_details && bytes.get(value_at) == Some(&b'[') {
                         details_array = Some(depth + 1);
                         index = value_at;
                         continue;
                     }
-                    if key != reasoning_details && bytes.get(value_at) == Some(&b'"') {
+                    if key == reasoning_details && bytes.get(value_at) == Some(&b'{') {
+                        details_object = Some(depth + 1);
+                        index = value_at;
+                        continue;
+                    }
+                    if key == audio && bytes.get(value_at) == Some(&b'{') {
+                        audio_object = Some(depth + 1);
+                        index = value_at;
+                        continue;
+                    }
+                    if key != reasoning_details
+                        && key != audio
+                        && bytes.get(value_at) == Some(&b'"')
+                    {
                         let Some(raw_end) = quoted_string_end(body, value_at) else {
                             return (found, index);
                         };
@@ -443,8 +539,23 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
             if byte == b']' && content_array == Some(closing) {
                 content_array = None;
             }
+            if byte == b']' && reasoning_array == Some(closing) {
+                reasoning_array = None;
+            }
+            if byte == b']' && refusal_array == Some(closing) {
+                refusal_array = None;
+            }
+            if byte == b'}' && content_object == Some(closing) {
+                content_object = None;
+            }
             if byte == b']' && details_array == Some(closing) {
                 details_array = None;
+            }
+            if byte == b'}' && details_object == Some(closing) {
+                details_object = None;
+            }
+            if byte == b'}' && audio_object == Some(closing) {
+                audio_object = None;
             }
             let index_here = tool_indexes
                 .iter()
@@ -3426,6 +3537,617 @@ mod coverage_edges {
         let restored = restore_stream(&vault, &body);
         assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
         assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    fn sse_content_string_array(index: Option<u64>, texts: &[&str]) -> String {
+        let items = texts
+            .iter()
+            .map(|text| encode_json_string(text))
+            .collect::<Vec<_>>()
+            .join(",");
+        match index {
+            Some(index) => format!(
+                "data: {{\"choices\":[{{\"index\":{index},\"delta\":{{\"content\":[{items}]}}}}]}}\n\n"
+            ),
+            None => format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":[{items}]}}}}]}}\n\n"
+            ),
+        }
+    }
+
+    fn sse_part_body(index: u64, key: &str, text: &str) -> String {
+        let encoded = encode_json_string(text);
+        let kind = if key == "output_text" {
+            "output_text"
+        } else {
+            "text"
+        };
+        format!(
+            "data: {{\"choices\":[{{\"index\":{index},\"delta\":{{\"content\":[{{\"type\":\"{kind}\",\"{key}\":{encoded}}}]}}}}]}}\n\n"
+        )
+    }
+
+    #[test]
+    fn a_content_array_of_strings_joins_across_events() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_content_string_array(Some(0), &[&head]);
+        body.push_str(&sse_content_string_array(Some(0), &[&tail]));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn two_strings_in_one_content_array_join() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let body = sse_content_string_array(Some(0), &[&head, &tail]);
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn content_array_strings_that_are_not_a_token_stay_apart() {
+        let body = sse_content_string_array(Some(0), &["reach", "1_score"]);
+        let vault = Vault::new();
+        let restored = restore_stream(&vault, &body);
+        assert!(restored.contains("reach"), "{restored}");
+        assert!(restored.contains("1_score"), "{restored}");
+        assert!(!restored.contains("h1_"), "{restored}");
+    }
+
+    #[test]
+    fn a_part_body_named_content_or_output_text_joins() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        for key in ["content", "output_text"] {
+            let mut body = sse_part_body(0, key, &head);
+            body.push_str(&sse_part_body(0, key, &tail));
+            let restored = restore_stream(&vault, &body);
+            assert_eq!(
+                restored.matches("ada@example.com").count(),
+                1,
+                "{key} {restored}"
+            );
+            assert!(!restored.contains("h1_email_"), "{key} {restored}");
+        }
+    }
+
+    #[test]
+    fn a_text_part_and_an_output_text_part_join() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_choice_text_part(0, &head);
+        body.push_str(&sse_part_body(0, "output_text", &tail));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_content_array_string_does_not_finish_reasoning() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_content_string_array(Some(0), &[&head]);
+        body.push_str(&sse_choice_delta_field("reasoning", 0, &tail));
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+    }
+
+    #[test]
+    fn a_content_array_string_joins_when_the_later_event_names_the_choice() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_content_string_array(None, &[&head]);
+        body.push_str(&sse_content_string_array(Some(0), &[&tail]));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    fn sse_arguments_without_a_tool_index(choice: u64, text: &str) -> String {
+        let encoded = encode_json_string(text);
+        format!(
+            "data: {{\"choices\":[{{\"index\":{choice},\"delta\":{{\"tool_calls\":[{{\"function\":{{\"arguments\":{encoded}}}}}]}}}}]}}\n\n"
+        )
+    }
+
+    #[test]
+    fn an_omitted_tool_index_joins_the_named_tool() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let named_first = format!(
+            "{}{}",
+            sse_choice_arguments(0, 0, &head),
+            sse_arguments_without_a_tool_index(0, &tail)
+        );
+        let named_later = format!(
+            "{}{}",
+            sse_arguments_without_a_tool_index(0, &head),
+            sse_choice_arguments(0, 0, &tail)
+        );
+        for body in [named_first, named_later] {
+            let restored = restore_stream(&vault, &body);
+            assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+            assert!(!restored.contains("h1_email_"), "{restored}");
+        }
+    }
+
+    #[test]
+    fn two_tool_indexes_on_one_choice_do_not_join() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_choice_arguments(0, 0, &head);
+        body.push_str(&sse_choice_arguments(0, 1, &tail));
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+    }
+
+    #[test]
+    fn an_omitted_tool_index_does_not_pick_between_two_tools() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_choice_arguments(0, 0, &head);
+        body.push_str(&sse_choice_arguments(0, 1, "hello"));
+        body.push_str(&sse_arguments_without_a_tool_index(0, &tail));
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(joined.contains("hello"), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+    }
+
+    #[test]
+    fn a_function_call_without_a_tool_index_still_joins() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let left = encode_json_string(&head);
+        let right = encode_json_string(&tail);
+        let body = format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"function_call\":{{\"arguments\":{left}}}}}}}]}}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{\"function_call\":{{\"arguments\":{right}}}}}}}]}}\n\n"
+        );
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    fn sse_audio_transcript(index: Option<u64>, text: &str) -> String {
+        let encoded = encode_json_string(text);
+        match index {
+            Some(index) => format!(
+                "data: {{\"choices\":[{{\"index\":{index},\"delta\":{{\"audio\":{{\"transcript\":{encoded}}}}}}}]}}\n\n"
+            ),
+            None => format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"audio\":{{\"transcript\":{encoded}}}}}}}]}}\n\n"
+            ),
+        }
+    }
+
+    fn sse_audio_transcript_index_after(index: u64, text: &str) -> String {
+        let encoded = encode_json_string(text);
+        format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"audio\":{{\"transcript\":{encoded}}}}},\"index\":{index}}}]}}\n\n"
+        )
+    }
+
+    fn sse_reasoning_details_object(index: Option<u64>, field: &str, text: &str) -> String {
+        let encoded = encode_json_string(text);
+        match index {
+            Some(index) => format!(
+                "data: {{\"choices\":[{{\"index\":{index},\"delta\":{{\"reasoning_details\":{{\"{field}\":{encoded}}}}}}}]}}\n\n"
+            ),
+            None => format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"reasoning_details\":{{\"{field}\":{encoded}}}}}}}]}}\n\n"
+            ),
+        }
+    }
+
+    #[test]
+    fn a_thinking_string_joins_across_events() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_choice_delta_field("thinking", 0, &head);
+        body.push_str(&sse_choice_delta_field("thinking", 0, &tail));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_thinking_string_joins_reasoning_and_reasoning_content() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let pairs = [
+            (
+                sse_choice_delta_field("thinking", 0, &head),
+                sse_choice_delta_field("reasoning", 0, &tail),
+            ),
+            (
+                sse_choice_delta_field("reasoning", 0, &head),
+                sse_choice_delta_field("thinking", 0, &tail),
+            ),
+            (
+                sse_choice_delta_field("thinking", 0, &head),
+                sse_reasoning_content(Some(0), &tail),
+            ),
+            (
+                sse_choice_delta_field("thinking", 0, &head),
+                format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"thinking\":{}}}}}]}}\n\n",
+                    encode_json_string(&tail)
+                ),
+            ),
+        ];
+        for (left, right) in pairs {
+            let restored = restore_stream(&vault, &format!("{left}{right}"));
+            assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+            assert!(!restored.contains("h1_email_"), "{restored}");
+        }
+    }
+
+    #[test]
+    fn a_thinking_string_does_not_finish_content_or_arguments() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut content = sse_choice_delta_field("thinking", 0, &head);
+        content.push_str(&sse_choice_content(0, &tail));
+        let mut arguments = sse_choice_delta_field("thinking", 0, &head);
+        arguments.push_str(&sse_choice_arguments(0, 0, &tail));
+        for body in [content, arguments] {
+            let joined = reassemble_streamed_deltas(&body, &vault);
+            assert!(!joined.contains("ada@example.com"), "{joined}");
+            assert!(joined.contains(&head), "{joined}");
+            assert!(joined.contains(&tail), "{joined}");
+            assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+        }
+    }
+
+    #[test]
+    fn a_reasoning_details_object_text_joins_across_events() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_reasoning_details_object(Some(0), "text", &head);
+        body.push_str(&sse_reasoning_details_object(Some(0), "text", &tail));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_reasoning_details_object_text_joins_array_text() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_reasoning_details_object(Some(0), "text", &head);
+        body.push_str(&sse_reasoning_detail(0, "text", &tail));
+        let swapped = format!(
+            "{}{}",
+            sse_reasoning_detail(0, "text", &head),
+            sse_reasoning_details_object(Some(0), "text", &tail)
+        );
+        for body in [body, swapped] {
+            let restored = restore_stream(&vault, &body);
+            assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+            assert!(!restored.contains("h1_email_"), "{restored}");
+        }
+    }
+
+    #[test]
+    fn a_reasoning_details_object_summary_joins() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_reasoning_details_object(Some(0), "summary", &head);
+        body.push_str(&sse_reasoning_detail(0, "summary", &tail));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_reasoning_details_object_text_does_not_finish_content_or_arguments() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut content = sse_reasoning_details_object(Some(0), "text", &head);
+        content.push_str(&sse_choice_content(0, &tail));
+        let mut arguments = sse_reasoning_details_object(Some(0), "text", &head);
+        arguments.push_str(&sse_choice_arguments(0, 0, &tail));
+        for body in [content, arguments] {
+            let joined = reassemble_streamed_deltas(&body, &vault);
+            assert!(!joined.contains("ada@example.com"), "{joined}");
+            assert!(joined.contains(&head), "{joined}");
+            assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+        }
+    }
+
+    #[test]
+    fn a_reasoning_details_object_text_does_not_finish_a_reasoning_value() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_choice_delta_field("reasoning", 0, &head);
+        body.push_str(&sse_reasoning_details_object(Some(0), "text", &tail));
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(joined.contains(&head), "{joined}");
+        assert!(joined.contains(&tail), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+    }
+
+    #[test]
+    fn a_reasoning_details_object_summary_does_not_finish_text() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_reasoning_details_object(Some(0), "text", &head);
+        body.push_str(&sse_reasoning_details_object(Some(0), "summary", &tail));
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(joined.contains(&head), "{joined}");
+        assert!(joined.contains(&tail), "{joined}");
+    }
+
+    #[test]
+    fn a_reasoning_details_object_data_does_not_finish_text() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_reasoning_details_object(Some(0), "text", &head);
+        body.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_details\":{{\"data\":{}}}}}}}]}}\n\n",
+            encode_json_string(&tail)
+        ));
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(joined.contains(&head), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+    }
+
+    #[test]
+    fn a_reasoning_details_object_joins_when_the_later_event_names_the_choice() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_reasoning_details_object(None, "text", &head);
+        body.push_str(&sse_reasoning_details_object(Some(0), "text", &tail));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_streamed_audio_transcript_joins_across_events() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_audio_transcript(Some(0), &head);
+        body.push_str(&sse_audio_transcript(Some(0), &tail));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn an_audio_transcript_stays_apart_from_the_other_lanes() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut content = sse_audio_transcript(Some(0), &head);
+        content.push_str(&sse_choice_content(0, &tail));
+        let mut reasoning = sse_audio_transcript(Some(0), &head);
+        reasoning.push_str(&sse_choice_delta_field("reasoning", 0, &tail));
+        let mut refusal = sse_audio_transcript(Some(0), &head);
+        refusal.push_str(&sse_choice_delta_field("refusal", 0, &tail));
+        let mut arguments = sse_audio_transcript(Some(0), &head);
+        arguments.push_str(&sse_choice_arguments(0, 0, &tail));
+        for body in [content, reasoning, refusal, arguments] {
+            let joined = reassemble_streamed_deltas(&body, &vault);
+            assert!(!joined.contains("ada@example.com"), "{joined}");
+            assert!(joined.contains(&head), "{joined}");
+            assert!(joined.contains(&tail), "{joined}");
+            assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+        }
+    }
+
+    #[test]
+    fn audio_data_does_not_finish_a_transcript() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_audio_transcript(Some(0), &head);
+        body.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"audio\":{{\"data\":{}}}}}}}]}}\n\n",
+            encode_json_string(&tail)
+        ));
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(joined.contains(&head), "{joined}");
+        assert!(joined.contains(&tail), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+    }
+
+    #[test]
+    fn a_content_string_beside_an_audio_transcript_still_restores() {
+        let mut vault = Vault::new();
+        let (token, _) =
+            hushid::shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let mut body = sse_choice_content(0, &token);
+        body.push_str(&sse_audio_transcript(Some(0), "hello"));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(restored.contains("hello"), "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn two_choices_keep_audio_transcripts_apart() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_audio_transcript(Some(0), &head);
+        body.push_str(&sse_audio_transcript(Some(1), &tail));
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+    }
+
+    #[test]
+    fn an_audio_transcript_joins_when_the_later_event_names_the_choice() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_audio_transcript(None, &head);
+        body.push_str(&sse_audio_transcript(Some(0), &tail));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_choice_index_after_the_audio_delta_still_joins() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_audio_transcript_index_after(0, &head);
+        body.push_str(&sse_audio_transcript_index_after(1, "hello"));
+        body.push_str(&sse_audio_transcript_index_after(0, &tail));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(restored.contains("hello"), "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    fn sse_delta_string_array(field: &str, index: Option<u64>, texts: &[&str]) -> String {
+        let items = texts
+            .iter()
+            .map(|text| encode_json_string(text))
+            .collect::<Vec<_>>()
+            .join(",");
+        match index {
+            Some(index) => format!(
+                "data: {{\"choices\":[{{\"index\":{index},\"delta\":{{\"{field}\":[{items}]}}}}]}}\n\n"
+            ),
+            None => format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"{field}\":[{items}]}}}}]}}\n\n"
+            ),
+        }
+    }
+
+    fn sse_content_object(index: Option<u64>, key: &str, text: &str) -> String {
+        let encoded = encode_json_string(text);
+        let kind = if key == "output_text" {
+            "output_text"
+        } else {
+            "text"
+        };
+        match index {
+            Some(index) => format!(
+                "data: {{\"choices\":[{{\"index\":{index},\"delta\":{{\"content\":{{\"type\":\"{kind}\",\"{key}\":{encoded}}}}}}}]}}\n\n"
+            ),
+            None => format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":{{\"type\":\"{kind}\",\"{key}\":{encoded}}}}}}}]}}\n\n"
+            ),
+        }
+    }
+
+    #[test]
+    fn a_reasoning_array_of_strings_joins_across_events() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_delta_string_array("reasoning", Some(0), &[&head]);
+        body.push_str(&sse_delta_string_array("reasoning", Some(0), &[&tail]));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn two_strings_in_one_reasoning_array_join() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let body = sse_delta_string_array("reasoning", Some(0), &[&head, &tail]);
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_reasoning_array_joins_a_reasoning_string() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_delta_string_array("reasoning", Some(0), &[&head]);
+        body.push_str(&sse_choice_delta_field("reasoning", 0, &tail));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_reasoning_array_does_not_finish_content() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_delta_string_array("reasoning", Some(0), &[&head]);
+        body.push_str(&sse_choice_content(0, &tail));
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+    }
+
+    #[test]
+    fn a_refusal_array_of_strings_joins_across_events() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_delta_string_array("refusal", Some(0), &[&head]);
+        body.push_str(&sse_delta_string_array("refusal", Some(0), &[&tail]));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_refusal_array_does_not_finish_reasoning() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_delta_string_array("refusal", Some(0), &[&head]);
+        body.push_str(&sse_choice_delta_field("reasoning", 0, &tail));
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+    }
+
+    #[test]
+    fn a_content_object_text_joins_across_events() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_content_object(Some(0), "text", &head);
+        body.push_str(&sse_content_object(Some(0), "text", &tail));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_content_object_joins_a_content_string() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_content_object(Some(0), "text", &head);
+        body.push_str(&sse_choice_content(0, &tail));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_content_object_output_text_joins() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_content_object(Some(0), "output_text", &head);
+        body.push_str(&sse_content_object(Some(0), "output_text", &tail));
+        let restored = restore_stream(&vault, &body);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_content_object_does_not_finish_reasoning() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_content_object(Some(0), "text", &head);
+        body.push_str(&sse_choice_delta_field("reasoning", 0, &tail));
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
     }
 
     #[test]
