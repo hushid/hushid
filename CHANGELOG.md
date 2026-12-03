@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.12](https://github.com/hushid/hushid/compare/hushid-v0.1.11...hushid-v0.1.12) (2026-12-03)
+
+
+### Bug Fixes
+
+* keep each streamed choice on its own lane ([#304](https://github.com/hushid/hushid/issues/304)) ([c9edf16](https://github.com/hushid/hushid/commit/c9edf163b96e7c6869d7f71b6b22ffde856e2659))
+* treat wait_background and kill_background as local reads ([#306](https://github.com/hushid/hushid/issues/306)) ([70ba791](https://github.com/hushid/hushid/commit/70ba791b743f0f9482a0e6140dad39bbd189852b))
+
 ## [0.1.11](https://github.com/hushid/hushid/compare/hushid-v0.1.10...hushid-v0.1.11) (2026-12-02)
 
 
