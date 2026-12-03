@@ -105,7 +105,10 @@ fn event_stream(content_type: &str) -> bool {
 /// [`restore_chat`] rejects a partial `h1_` inside one string. A trailing
 /// `h` or `h1` stays with the next values in the same stream while those
 /// values are still the start of a token. Content for one choice index
-/// is one stream. A missing choice index stays the single content stream.
+/// is one stream. That index belongs to the object that contains `delta`,
+/// including when a newline or carriage return sits between them. An index
+/// after `delta` does not apply to the next object, and a nested index is
+/// not the choice. A missing choice index stays the single content stream.
 /// Tool arguments are one stream for each choice and tool index. A missing
 /// choice keeps the tool index alone. The held pieces return to their own
 /// events when a later value in that stream does not continue the token.
@@ -254,14 +257,19 @@ struct DeltaContent {
     lane: String,
 }
 
+/// One JSON object. Its `index` applies only to a `delta` in this object.
+struct ChoiceFrame {
+    choice: Option<u64>,
+    untagged_content: Vec<usize>,
+    untagged_arguments: Vec<usize>,
+}
+
 fn streamed_delta_contents(body: &str) -> Vec<DeltaContent> {
     let bytes = body.as_bytes();
     let mut slots: Vec<DeltaContent> = Vec::new();
     let mut index = 0;
     let mut in_string = false;
-    let mut choice_index: Option<u64> = None;
-    let mut untagged_content: Vec<usize> = Vec::new();
-    let mut untagged_arguments: Vec<usize> = Vec::new();
+    let mut frames: Vec<ChoiceFrame> = Vec::new();
     while index < bytes.len() {
         let byte = bytes[index];
         if in_string {
@@ -275,10 +283,17 @@ fn streamed_delta_contents(body: &str) -> Vec<DeltaContent> {
             index += 1;
             continue;
         }
-        if byte == b'\n' {
-            choice_index = None;
-            untagged_content.clear();
-            untagged_arguments.clear();
+        if byte == b'{' {
+            frames.push(ChoiceFrame {
+                choice: None,
+                untagged_content: Vec::new(),
+                untagged_arguments: Vec::new(),
+            });
+            index += 1;
+            continue;
+        }
+        if byte == b'}' {
+            frames.pop();
             index += 1;
             continue;
         }
@@ -289,12 +304,14 @@ fn streamed_delta_contents(body: &str) -> Vec<DeltaContent> {
                 if bytes.get(after) == Some(&b':') {
                     let value_at = skip_ascii_ws(body, after + 1);
                     if let Some((value, end)) = json_uint(body, value_at) {
-                        choice_index = Some(value);
-                        for slot in untagged_content.drain(..) {
-                            slots[slot].lane = format!("content:{value}");
-                        }
-                        for slot in untagged_arguments.drain(..) {
-                            slots[slot].lane = include_choice(&slots[slot].lane, value);
+                        if let Some(frame) = frames.last_mut() {
+                            frame.choice = Some(value);
+                            for slot in frame.untagged_content.drain(..) {
+                                slots[slot].lane = format!("content:{value}");
+                            }
+                            for slot in frame.untagged_arguments.drain(..) {
+                                slots[slot].lane = include_choice(&slots[slot].lane, value);
+                            }
                         }
                         index = end;
                         continue;
@@ -307,24 +324,23 @@ fn streamed_delta_contents(body: &str) -> Vec<DeltaContent> {
                 if bytes.get(after) == Some(&b':') {
                     let value_at = skip_ascii_ws(body, after + 1);
                     if bytes.get(value_at) == Some(&b'{') {
-                        let (found, end) = strings_in_delta(body, value_at, choice_index);
+                        let choice = frames.last().and_then(|frame| frame.choice);
+                        let (found, end) = strings_in_delta(body, value_at, choice);
                         let base = slots.len();
-                        if choice_index.is_none() {
-                            for (offset, slot) in found.iter().enumerate() {
-                                if slot.lane == "content" {
-                                    untagged_content.push(base + offset);
-                                } else if slot.lane == "arguments"
-                                    || slot.lane.starts_with("arguments:")
-                                {
-                                    untagged_arguments.push(base + offset);
+                        if choice.is_none() {
+                            if let Some(frame) = frames.last_mut() {
+                                for (offset, slot) in found.iter().enumerate() {
+                                    if slot.lane == "content" {
+                                        frame.untagged_content.push(base + offset);
+                                    } else if slot.lane == "arguments"
+                                        || slot.lane.starts_with("arguments:")
+                                    {
+                                        frame.untagged_arguments.push(base + offset);
+                                    }
                                 }
                             }
-                        } else {
-                            untagged_content.clear();
-                            untagged_arguments.clear();
                         }
                         slots.extend(found);
-                        choice_index = None;
                         index = end;
                         continue;
                     }
@@ -2739,7 +2755,7 @@ mod coverage_edges {
     fn sse_choice_arguments_index_after(choice: u64, tool: u64, text: &str) -> String {
         let encoded = encode_json_string(text);
         format!(
-            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{tool},\"function\":{{\"arguments\":{encoded}}}}}]}}}},\"index\":{choice}}}]}}\n\n"
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{tool},\"function\":{{\"arguments\":{encoded}}}}}]}},\"index\":{choice}}}]}}\n\n"
         )
     }
 
@@ -2837,6 +2853,127 @@ mod coverage_edges {
         body.push_str(&sse_choice_content_index_after(1, "hello"));
         body.push_str(&sse_choice_content_index_after(0, &token[cut..]));
         body.push_str("data: [DONE]\n\n");
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        let restored = restore_chat(&joined, &vault).expect(&joined);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(restored.contains("hello"), "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    fn email_halves(vault: &mut Vault) -> (String, String) {
+        let (token, _) = hushid::shield_text(vault, &Glossary::empty(), "ada@example.com").unwrap();
+        assert!(token.starts_with("h1_email_"), "{token}");
+        let cut = "h1_".len();
+        (token[..cut].to_string(), token[cut..].to_string())
+    }
+
+    fn sse_choice_content_wrapped(index: u64, text: &str) -> String {
+        let encoded = encode_json_string(text);
+        format!(
+            "data: {{\n  \"choices\": [{{\n    \"index\": {index},\n    \"delta\": {{\"content\": {encoded}}}\n  }}]\n}}\n\n"
+        )
+    }
+
+    #[test]
+    fn a_wrapped_choice_index_still_joins_its_delta() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_choice_content_wrapped(0, &head);
+        body.push_str(&sse_choice_content_wrapped(1, "hello"));
+        body.push_str(&sse_choice_content_wrapped(0, &tail));
+        body.push_str("data: [DONE]\n\n");
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        let restored = restore_chat(&joined, &vault).expect(&joined);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(restored.contains("hello"), "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_crlf_between_the_choice_index_and_the_delta_keeps_the_choice() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_choice_content_wrapped(0, &head).replace('\n', "\r\n");
+        body.push_str(&sse_choice_content_wrapped(1, "hello").replace('\n', "\r\n"));
+        body.push_str(&sse_choice_content_wrapped(0, &tail).replace('\n', "\r\n"));
+        body.push_str("data: [DONE]\r\n\r\n");
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        let restored = restore_chat(&joined, &vault).expect(&joined);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(restored.contains("hello"), "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn an_index_after_delta_does_not_stick_to_the_next_choice() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let head = encode_json_string(&head);
+        let tail = encode_json_string(&tail);
+        let body = format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{head}}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"\"}},\"index\":0}},{{\"delta\":{{\"content\":{tail}}},\"index\":1}}]}}\n\ndata: [DONE]\n\n"
+        );
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(joined.contains("email_"), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+    }
+
+    #[test]
+    fn hello_after_an_index_does_not_finish_the_other_choice() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let head = encode_json_string(&head);
+        let tail = encode_json_string(&tail);
+        let body = format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{head}}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"hello\"}},\"index\":0}},{{\"delta\":{{\"content\":{tail}}},\"index\":1}}]}}\n\ndata: [DONE]\n\n"
+        );
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(joined.contains("hello"), "{joined}");
+        assert!(joined.contains("email_"), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+    }
+
+    #[test]
+    fn a_nested_index_does_not_replace_the_choice() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let head = encode_json_string(&head);
+        let tail = encode_json_string(&tail);
+        let body = format!(
+            "data: {{\"choices\":[{{\"index\":0,\"meta\":{{\"index\":4}},\"delta\":{{\"content\":{head}}}}}]}}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{tail}}}}}]}}\n\ndata: [DONE]\n\n"
+        );
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        let restored = restore_chat(&joined, &vault).expect(&joined);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn an_index_after_a_tool_delta_does_not_stick_to_the_next_choice() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let head = encode_json_string(&head);
+        let tail = encode_json_string(&tail);
+        let body = format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":{head}}}}}]}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"\"}}}}]}},\"index\":0}},{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":{tail}}}}}]}},\"index\":1}}]}}\n\ndata: [DONE]\n\n"
+        );
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(joined.contains("email_"), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
+    }
+
+    #[test]
+    fn two_choices_in_one_chunk_keep_an_index_before_each_delta() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let head = encode_json_string(&head);
+        let tail = encode_json_string(&tail);
+        let body = format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{head}}}}},{{\"index\":1,\"delta\":{{\"content\":\"hello\"}}}}]}}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{tail}}}}}]}}\n\ndata: [DONE]\n\n"
+        );
         let joined = reassemble_streamed_deltas(&body, &vault);
         let restored = restore_chat(&joined, &vault).expect(&joined);
         assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
