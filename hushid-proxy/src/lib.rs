@@ -22,7 +22,7 @@
 //! response. A body shorter than a declared
 //! `Content-Length` is refused for both directions. A redirect is not followed.
 
-use hushid::{Glossary, HeldStream, JsonError, Vault, SECRET_MARK};
+use hushid::{Glossary, JsonError, StreamDelta, StreamField, StreamLanes, Vault};
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
@@ -121,24 +121,8 @@ fn reassemble_streamed_deltas(body: &str, vault: &Vault) -> String {
     if slots.len() < 2 {
         return body.to_string();
     }
-    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    for index in 0..slots.len() {
-        let lane = lane_for_join(&slots, index);
-        if let Some((_, indexes)) = groups.iter_mut().find(|(group, _)| group == &lane) {
-            indexes.push(index);
-        } else {
-            groups.push((lane, vec![index]));
-        }
-    }
-    let mut pieces: Vec<String> = slots.iter().map(|slot| slot.decoded.clone()).collect();
-    for (_, indexes) in &groups {
-        if indexes.len() < 2 {
-            continue;
-        }
-        for (slot_index, piece) in indexes.iter().zip(join_lane(&slots, indexes, vault)) {
-            pieces[*slot_index] = piece;
-        }
-    }
+    let deltas: Vec<StreamDelta<'_>> = slots.iter().map(slot_delta).collect();
+    let pieces = StreamLanes::reassemble(&deltas, vault);
     if slots
         .iter()
         .zip(pieces.iter())
@@ -153,104 +137,45 @@ fn reassemble_streamed_deltas(body: &str, vault: &Vault) -> String {
     out
 }
 
-fn join_lane(slots: &[DeltaContent], indexes: &[usize], vault: &Vault) -> Vec<String> {
-    let mut pending = String::new();
-    let mut pending_parts: Vec<String> = Vec::new();
-    let mut emitted: Vec<String> = Vec::with_capacity(indexes.len());
-    for (position, slot_index) in indexes.iter().enumerate() {
-        let next = &slots[*slot_index].decoded;
-        let chunk = if pending.is_empty() {
-            next.clone()
-        } else if join_completes_token(&pending, next, vault) {
-            let combined = format!("{pending}{next}");
-            pending.clear();
-            pending_parts.clear();
-            combined
-        } else if join_extends_prefix(&pending, next) {
-            pending.push_str(next);
-            pending_parts.push(next.clone());
-            emitted.push(String::new());
-            if position + 1 == indexes.len() {
-                restore_pending_parts(&mut emitted, &pending_parts);
-                pending.clear();
-                pending_parts.clear();
-            }
-            continue;
-        } else {
-            restore_pending_parts(&mut emitted, &pending_parts);
-            pending.clear();
-            pending_parts.clear();
-            next.clone()
-        };
-        let mut held = HeldStream::new();
-        let mut piece = held.push_restore(&chunk, vault);
-        let hold = held.finish();
-        if position + 1 == indexes.len() || hold.is_empty() {
-            piece.push_str(&vault.restore_display(&hold));
-            pending.clear();
-            pending_parts.clear();
-        } else {
-            pending.clone_from(&hold);
-            pending_parts = vec![hold];
+fn slot_delta(slot: &DeltaContent) -> StreamDelta<'_> {
+    let (field, choice, tool) = parse_lane(&slot.lane);
+    StreamDelta {
+        field,
+        choice,
+        tool,
+        text: &slot.decoded,
+    }
+}
+
+/// The scanner records `content`, `reasoning`, `refusal`, or `arguments`,
+/// with `:choice` and `:tool` when those indexes were present.
+fn parse_lane(lane: &str) -> (StreamField, Option<u64>, Option<u64>) {
+    if let Some(rest) = lane.strip_prefix("arguments") {
+        if rest.is_empty() {
+            return (StreamField::Arguments, None, None);
         }
-        emitted.push(piece);
+        let rest = rest.trim_start_matches(':');
+        if let Some((choice, tool)) = rest.split_once(':') {
+            let choice = parse_lane_index(choice);
+            let tool = parse_lane_index(tool);
+            return (StreamField::Arguments, choice, tool);
+        }
+        return (StreamField::Arguments, None, parse_lane_index(rest));
     }
-    if !pending_parts.is_empty() {
-        restore_pending_parts(&mut emitted, &pending_parts);
-    }
-    emitted
+    let (name, choice) = lane.split_once(':').unwrap_or((lane, ""));
+    let field = match name {
+        "reasoning" => StreamField::Reasoning,
+        "refusal" => StreamField::Refusal,
+        _ => StreamField::Content,
+    };
+    (field, parse_lane_index(choice), None)
 }
 
-/// A held `h` or `h1` is only part of the next value when that join
-/// finishes `h1_secret` or a typed token. Other suffixes stay put.
-fn join_completes_token(hold: &str, next: &str, vault: &Vault) -> bool {
-    if hold.is_empty() || next.is_empty() {
-        return false;
-    }
-    let joined = format!("{hold}{next}");
-    if hold.len() < SECRET_MARK.len()
-        && SECRET_MARK.as_bytes()[..hold.len()].eq_ignore_ascii_case(hold.as_bytes())
-        && joined.len() >= SECRET_MARK.len()
-        && joined.as_bytes()[..SECRET_MARK.len()].eq_ignore_ascii_case(SECRET_MARK.as_bytes())
-    {
-        return true;
-    }
-    let restored = vault.restore_display(&joined);
-    if restored == joined {
-        return false;
-    }
-    let same = joined
-        .bytes()
-        .zip(restored.bytes())
-        .take_while(|(left, right)| left == right)
-        .count();
-    same < hold.len()
-}
-
-/// A held prefix stays open when the next value is empty or makes a longer
-/// prefix that is still not a finished token. A finished token is
-/// [`join_completes_token`], not this.
-fn join_extends_prefix(hold: &str, next: &str) -> bool {
-    if hold.is_empty() {
-        return false;
-    }
-    if next.is_empty() {
-        return true;
-    }
-    let joined = format!("{hold}{next}");
-    let mut stream = HeldStream::new();
-    let stable = stream.push(&joined);
-    let still = stream.finish();
-    stable.is_empty() && still.len() > hold.len()
-}
-
-fn restore_pending_parts(emitted: &mut [String], parts: &[String]) {
-    if parts.is_empty() {
-        return;
-    }
-    let start = emitted.len() - parts.len();
-    for (offset, part) in parts.iter().enumerate() {
-        emitted[start + offset].push_str(part);
+fn parse_lane_index(text: &str) -> Option<u64> {
+    if text.is_empty() {
+        None
+    } else {
+        text.parse().ok()
     }
 }
 
@@ -506,54 +431,6 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
         index += 1;
     }
     (found, index)
-}
-
-/// A tool-only fragment joins the one choice that already used that tool.
-/// The scanner still records the indexes that fragment carried.
-fn lane_for_join(slots: &[DeltaContent], index: usize) -> String {
-    let lane = &slots[index].lane;
-    let Some(tool) = tool_only_argument(lane) else {
-        return lane.clone();
-    };
-    let mut found: Option<u64> = None;
-    for earlier in &slots[..index] {
-        let Some((choice, earlier_tool)) = choice_and_tool(&earlier.lane) else {
-            continue;
-        };
-        if earlier_tool != tool {
-            continue;
-        }
-        if let Some(existing) = found {
-            if existing != choice {
-                return lane.clone();
-            }
-        } else {
-            found = Some(choice);
-        }
-    }
-    match found {
-        Some(choice) => format!("arguments:{choice}:{tool}"),
-        None => lane.clone(),
-    }
-}
-
-/// `arguments:0` names a tool and no choice. A second colon means the
-/// choice was present.
-fn tool_only_argument(lane: &str) -> Option<u64> {
-    let rest = lane.strip_prefix("arguments:")?;
-    if rest.is_empty() || rest.contains(':') {
-        return None;
-    }
-    rest.parse().ok()
-}
-
-fn choice_and_tool(lane: &str) -> Option<(u64, u64)> {
-    let rest = lane.strip_prefix("arguments:")?;
-    let (choice, tool) = rest.split_once(':')?;
-    if choice.is_empty() || tool.is_empty() || tool.contains(':') {
-        return None;
-    }
-    Some((choice.parse().ok()?, tool.parse().ok()?))
 }
 
 /// A choice with no tool index ends in `:` so it does not share a lane

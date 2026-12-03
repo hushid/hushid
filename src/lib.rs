@@ -42,7 +42,7 @@ pub use seal::{open as open_sealed, seal as seal_transcript, SealError};
 pub use session::{Session, SessionError, StoredMessage};
 pub use shield::{shield_text, shield_text_with, Operator};
 pub use sink::{classify, judge, known_tool_sinks, permissions_view, Ephemeral, Judgment, Sink};
-pub use stream::{ArgumentBuffer, HeldStream};
+pub use stream::{ArgumentBuffer, HeldStream, StreamDelta, StreamField, StreamLanes};
 #[cfg(fuzzing)]
 pub use token::{find_h1, parse_token_at, secret_mark_at, ParsedToken};
 pub use token::{format_token, Kind, TokenError, SECRET_MARK};
