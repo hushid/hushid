@@ -222,6 +222,7 @@ impl StreamLanes {
             }
             coalesce_holds(&mut self.holds);
         }
+        retarget_argument_holds(&mut self.holds, &self.seen);
         let key = lane_key(&self.seen, self.seen.len() - 1);
         let pending = take_pending(&mut self.holds, key);
         let next = delta.text;
@@ -359,17 +360,104 @@ fn sole_choice(parts: &[(StreamField, Option<u64>, Option<u64>)]) -> Option<u64>
     found
 }
 
+fn sole_choice_for_tool(
+    parts: &[(StreamField, Option<u64>, Option<u64>)],
+    tool_index: u64,
+) -> Option<u64> {
+    let mut found: Option<u64> = None;
+    for (field, choice, tool) in parts {
+        if *field != StreamField::Arguments {
+            continue;
+        }
+        let (Some(choice), Some(tool)) = (*choice, *tool) else {
+            continue;
+        };
+        if tool != tool_index {
+            continue;
+        }
+        match found {
+            None => found = Some(choice),
+            Some(existing) if existing != choice => return None,
+            _ => {}
+        }
+    }
+    found
+}
+
+fn sole_tool_for_choice(
+    parts: &[(StreamField, Option<u64>, Option<u64>)],
+    choice_index: u64,
+) -> Option<u64> {
+    let mut found: Option<u64> = None;
+    for (field, choice, tool) in parts {
+        if *field != StreamField::Arguments {
+            continue;
+        }
+        let (Some(choice), Some(tool)) = (*choice, *tool) else {
+            continue;
+        };
+        if choice != choice_index {
+            continue;
+        }
+        match found {
+            None => found = Some(tool),
+            Some(existing) if existing != tool => return None,
+            _ => {}
+        }
+    }
+    found
+}
+
 fn lane_key(parts: &[(StreamField, Option<u64>, Option<u64>)], index: usize) -> LaneKey {
-    let (field, choice, tool) = parts[index];
-    let choice = match choice {
-        Some(choice) => Some(choice),
-        None => sole_choice(parts),
-    };
+    let (field, mut choice, mut tool) = parts[index];
+    if field == StreamField::Arguments {
+        if choice.is_none() {
+            choice = match tool {
+                Some(tool_index) => sole_choice_for_tool(parts, tool_index),
+                None => sole_choice(parts),
+            };
+        }
+        if tool.is_none() {
+            if let Some(choice_index) = choice {
+                if let Some(only) = sole_tool_for_choice(parts, choice_index) {
+                    tool = Some(only);
+                }
+            }
+        }
+    } else if choice.is_none() {
+        choice = sole_choice(parts);
+    }
     LaneKey {
         field,
         choice,
         tool,
     }
+}
+
+fn retarget_argument_holds(
+    holds: &mut Vec<(LaneKey, String)>,
+    seen: &[(StreamField, Option<u64>, Option<u64>)],
+) {
+    for (key, _) in holds.iter_mut() {
+        if key.field != StreamField::Arguments {
+            continue;
+        }
+        if key.choice.is_none() {
+            if let Some(tool) = key.tool {
+                if let Some(choice) = sole_choice_for_tool(seen, tool) {
+                    key.choice = Some(choice);
+                }
+            }
+        }
+        if key.tool.is_none() {
+            if let Some(choice) = key.choice {
+                if let Some(tool) = sole_tool_for_choice(seen, choice) {
+                    key.tool = Some(tool);
+                }
+            }
+        }
+    }
+    coalesce_holds(holds);
 }
 
 fn coalesce_holds(holds: &mut Vec<(LaneKey, String)>) {
@@ -788,5 +876,54 @@ mod rest_edges {
         let restored =
             lanes.push_restore(delta(StreamField::Content, Some(0), None, &tail), &vault);
         assert_eq!(restored, "ada@example.com");
+    }
+
+    #[test]
+    fn an_omitted_tool_index_joins_the_only_tool_for_that_choice() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_parts(&mut vault);
+        for (first_tool, second_tool) in [(Some(0u64), None), (None, Some(0))] {
+            let pieces = StreamLanes::reassemble(
+                &[
+                    delta(StreamField::Arguments, Some(0), first_tool, &head),
+                    delta(StreamField::Arguments, Some(0), second_tool, &tail),
+                ],
+                &vault,
+            );
+            assert!(
+                pieces.join("").contains("ada@example.com"),
+                "{first_tool:?} {second_tool:?} {pieces:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_tool_indexes_on_one_choice_stay_apart() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_parts(&mut vault);
+        let pieces = StreamLanes::reassemble(
+            &[
+                delta(StreamField::Arguments, Some(0), Some(0), &head),
+                delta(StreamField::Arguments, Some(0), Some(1), &tail),
+            ],
+            &vault,
+        );
+        assert!(!pieces.join("").contains("ada@example.com"), "{pieces:?}");
+    }
+
+    #[test]
+    fn an_omitted_tool_does_not_pick_between_two_tools() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_parts(&mut vault);
+        let pieces = StreamLanes::reassemble(
+            &[
+                delta(StreamField::Arguments, Some(0), Some(0), &head),
+                delta(StreamField::Arguments, Some(0), Some(1), "hello"),
+                delta(StreamField::Arguments, Some(0), None, &tail),
+            ],
+            &vault,
+        );
+        assert!(!pieces.join("").contains("ada@example.com"), "{pieces:?}");
+        assert!(pieces.join("").contains("hello"), "{pieces:?}");
     }
 }
