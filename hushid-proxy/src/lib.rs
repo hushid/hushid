@@ -109,20 +109,23 @@ fn event_stream(content_type: &str) -> bool {
 /// including when a newline or carriage return sits between them. An index
 /// after `delta` does not apply to the next object, and a nested index is
 /// not the choice. A missing choice index stays the single content stream.
-/// Tool arguments are one stream for each choice and tool index. A missing
-/// choice keeps the tool index alone. The held pieces return to their own
-/// events when a later value in that stream does not continue the token.
+/// Tool arguments are one stream for each choice and tool index. A later
+/// fragment that names only the tool index continues the only choice that
+/// has already used that tool. When more than one choice has used it, the
+/// fragment stays on the tool index alone. The held pieces return to their
+/// own events when a later value in that stream does not continue the token.
 fn reassemble_streamed_deltas(body: &str, vault: &Vault) -> String {
     let slots = streamed_delta_contents(body);
     if slots.len() < 2 {
         return body.to_string();
     }
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    for (index, slot) in slots.iter().enumerate() {
-        if let Some((_, indexes)) = groups.iter_mut().find(|(lane, _)| lane == &slot.lane) {
+    for index in 0..slots.len() {
+        let lane = lane_for_join(&slots, index);
+        if let Some((_, indexes)) = groups.iter_mut().find(|(group, _)| group == &lane) {
             indexes.push(index);
         } else {
-            groups.push((slot.lane.clone(), vec![index]));
+            groups.push((lane, vec![index]));
         }
     }
     let mut pieces: Vec<String> = slots.iter().map(|slot| slot.decoded.clone()).collect();
@@ -475,6 +478,54 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
         index += 1;
     }
     (found, index)
+}
+
+/// A tool-only fragment joins the one choice that already used that tool.
+/// The scanner still records the indexes that fragment carried.
+fn lane_for_join(slots: &[DeltaContent], index: usize) -> String {
+    let lane = &slots[index].lane;
+    let Some(tool) = tool_only_argument(lane) else {
+        return lane.clone();
+    };
+    let mut found: Option<u64> = None;
+    for earlier in &slots[..index] {
+        let Some((choice, earlier_tool)) = choice_and_tool(&earlier.lane) else {
+            continue;
+        };
+        if earlier_tool != tool {
+            continue;
+        }
+        if let Some(existing) = found {
+            if existing != choice {
+                return lane.clone();
+            }
+        } else {
+            found = Some(choice);
+        }
+    }
+    match found {
+        Some(choice) => format!("arguments:{choice}:{tool}"),
+        None => lane.clone(),
+    }
+}
+
+/// `arguments:0` names a tool and no choice. A second colon means the
+/// choice was present.
+fn tool_only_argument(lane: &str) -> Option<u64> {
+    let rest = lane.strip_prefix("arguments:")?;
+    if rest.is_empty() || rest.contains(':') {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+fn choice_and_tool(lane: &str) -> Option<(u64, u64)> {
+    let rest = lane.strip_prefix("arguments:")?;
+    let (choice, tool) = rest.split_once(':')?;
+    if choice.is_empty() || tool.is_empty() || tool.contains(':') {
+        return None;
+    }
+    Some((choice.parse().ok()?, tool.parse().ok()?))
 }
 
 /// A choice with no tool index ends in `:` so it does not share a lane
@@ -2823,6 +2874,34 @@ mod coverage_edges {
     #[test]
     fn a_tool_argument_token_stays_whole_when_another_choice_reuses_the_tool_index() {
         assert_choice_argument_split(sse_choice_arguments);
+    }
+
+    #[test]
+    fn a_tool_argument_continuation_without_a_choice_joins_that_tool() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_choice_arguments(0, 0, &head);
+        body.push_str(&sse_arguments(0, &tail));
+        body.push_str("data: [DONE]\n\n");
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        let restored = restore_chat(&joined, &vault).expect(&joined);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn a_tool_only_continuation_does_not_pick_between_two_choices() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_choice_arguments(0, 0, &head);
+        body.push_str(&sse_choice_arguments(1, 0, "hello"));
+        body.push_str(&sse_arguments(0, &tail));
+        body.push_str("data: [DONE]\n\n");
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(joined.contains("hello"), "{joined}");
+        assert!(joined.contains(&tail), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
     }
 
     #[test]
