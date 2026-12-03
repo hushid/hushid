@@ -112,7 +112,9 @@ fn event_stream(content_type: &str) -> bool {
 /// Tool arguments are one stream for each choice and tool index. A later
 /// fragment that names only the tool index continues the only choice that
 /// has already used that tool. When more than one choice has used it, the
-/// fragment stays on the tool index alone. The held pieces return to their
+/// fragment stays on the tool index alone. `reasoning`, `refusal`, and a
+/// `text` part inside a content array are their own joins. A reasoning
+/// value does not finish a content token. The held pieces return to their
 /// own events when a later value in that stream does not continue the token.
 fn reassemble_streamed_deltas(body: &str, vault: &Vault) -> String {
     let slots = streamed_delta_contents(body);
@@ -310,7 +312,8 @@ fn streamed_delta_contents(body: &str) -> Vec<DeltaContent> {
                         if let Some(frame) = frames.last_mut() {
                             frame.choice = Some(value);
                             for slot in frame.untagged_content.drain(..) {
-                                slots[slot].lane = format!("content:{value}");
+                                let kind = slots[slot].lane.clone();
+                                slots[slot].lane = format!("{kind}:{value}");
                             }
                             for slot in frame.untagged_arguments.drain(..) {
                                 slots[slot].lane = include_choice(&slots[slot].lane, value);
@@ -333,7 +336,10 @@ fn streamed_delta_contents(body: &str) -> Vec<DeltaContent> {
                         if choice.is_none() {
                             if let Some(frame) = frames.last_mut() {
                                 for (offset, slot) in found.iter().enumerate() {
-                                    if slot.lane == "content" {
+                                    if matches!(
+                                        slot.lane.as_str(),
+                                        "content" | "reasoning" | "refusal"
+                                    ) {
                                         frame.untagged_content.push(base + offset);
                                     } else if slot.lane == "arguments"
                                         || slot.lane.starts_with("arguments:")
@@ -365,6 +371,8 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
     let mut in_string = false;
     let mut found = Vec::new();
     let mut tool_indexes: Vec<(i32, u64)> = Vec::new();
+    // Depth of a `delta.content` array, so its `text` parts share the content lane.
+    let mut content_array: Option<i32> = None;
     // Arguments seen before `"index"` in the same tool call.
     let mut untagged: Vec<(usize, i32)> = Vec::new();
     while index < bytes.len() {
@@ -398,18 +406,35 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
                 }
             }
             let content: &[u8] = br#""content""#;
+            let reasoning: &[u8] = br#""reasoning""#;
+            let refusal: &[u8] = br#""refusal""#;
+            let text_key: &[u8] = br#""text""#;
             let arguments: &[u8] = br#""arguments""#;
-            let key = if depth == 1 && bytes[index..].starts_with(content) {
-                Some(content)
-            } else if depth > 1 && bytes[index..].starts_with(arguments) {
-                Some(arguments)
-            } else {
-                None
-            };
-            if let Some(key) = key {
+            let in_content_part = content_array.is_some_and(|array_depth| depth == array_depth + 1);
+            // The byte slice is the key that was present. The name is the lane.
+            let matched: Option<(&[u8], Option<&str>)> =
+                if depth == 1 && bytes[index..].starts_with(content) {
+                    Some((content, Some("content")))
+                } else if depth == 1 && bytes[index..].starts_with(reasoning) {
+                    Some((reasoning, Some("reasoning")))
+                } else if depth == 1 && bytes[index..].starts_with(refusal) {
+                    Some((refusal, Some("refusal")))
+                } else if in_content_part && bytes[index..].starts_with(text_key) {
+                    Some((text_key, Some("content")))
+                } else if depth > 1 && bytes[index..].starts_with(arguments) {
+                    Some((arguments, None))
+                } else {
+                    None
+                };
+            if let Some((key, text_lane)) = matched {
                 let after = skip_ascii_ws(body, index + key.len());
                 if bytes.get(after) == Some(&b':') {
                     let value_at = skip_ascii_ws(body, after + 1);
+                    if key == content && bytes.get(value_at) == Some(&b'[') {
+                        content_array = Some(depth + 1);
+                        index = value_at;
+                        continue;
+                    }
                     if bytes.get(value_at) == Some(&b'"') {
                         let Some(raw_end) = quoted_string_end(body, value_at) else {
                             return (found, index);
@@ -418,10 +443,10 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
                         else {
                             return (found, index);
                         };
-                        let lane = if key == content {
+                        let lane = if let Some(name) = text_lane {
                             match choice {
-                                Some(n) => format!("content:{n}"),
-                                None => "content".to_string(),
+                                Some(n) => format!("{name}:{n}"),
+                                None => name.to_string(),
                             }
                         } else {
                             let tool = tool_indexes
@@ -454,6 +479,9 @@ fn strings_in_delta(body: &str, open: usize, choice: Option<u64>) -> (Vec<DeltaC
         } else if byte == b'}' || byte == b']' {
             let closing = depth;
             depth -= 1;
+            if byte == b']' && content_array == Some(closing) {
+                content_array = None;
+            }
             let index_here = tool_indexes
                 .iter()
                 .rev()
@@ -3162,6 +3190,67 @@ mod coverage_edges {
         assert!(joined.contains("\"content\":\"email_\""), "{joined}");
         assert!(joined.contains("\"content\":\"nope\""), "{joined}");
         assert!(joined.contains("data: [DONE]"), "{joined}");
+    }
+
+    fn sse_choice_delta_field(field: &str, index: u64, text: &str) -> String {
+        let encoded = encode_json_string(text);
+        format!(
+            "data: {{\"choices\":[{{\"index\":{index},\"delta\":{{\"{field}\":{encoded}}}}}]}}\n\n"
+        )
+    }
+
+    fn sse_choice_text_part(index: u64, text: &str) -> String {
+        let encoded = encode_json_string(text);
+        format!(
+            "data: {{\"choices\":[{{\"index\":{index},\"delta\":{{\"content\":[{{\"type\":\"text\",\"text\":{encoded}}}]}}}}]}}\n\n"
+        )
+    }
+
+    fn assert_field_restores_around_other_content(field_event: impl Fn(u64, &str) -> String) {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = field_event(0, &head);
+        body.push_str(&sse_choice_content(1, "hello"));
+        body.push_str(&field_event(0, &tail));
+        body.push_str("data: [DONE]\n\n");
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        let restored = restore_chat(&joined, &vault).expect(&joined);
+        assert_eq!(restored.matches("ada@example.com").count(), 1, "{restored}");
+        assert!(restored.contains("hello"), "{restored}");
+        assert!(!restored.contains("h1_email_"), "{restored}");
+    }
+
+    #[test]
+    fn streamed_reasoning_joins_across_another_choice() {
+        assert_field_restores_around_other_content(|index, text| {
+            sse_choice_delta_field("reasoning", index, text)
+        });
+    }
+
+    #[test]
+    fn streamed_refusal_joins_across_another_choice() {
+        assert_field_restores_around_other_content(|index, text| {
+            sse_choice_delta_field("refusal", index, text)
+        });
+    }
+
+    #[test]
+    fn streamed_content_parts_join_across_another_choice() {
+        assert_field_restores_around_other_content(sse_choice_text_part);
+    }
+
+    #[test]
+    fn reasoning_does_not_finish_a_content_token() {
+        let mut vault = Vault::new();
+        let (head, tail) = email_halves(&mut vault);
+        let mut body = sse_choice_delta_field("reasoning", 0, &head);
+        body.push_str(&sse_choice_content(0, &tail));
+        body.push_str("data: [DONE]\n\n");
+        let joined = reassemble_streamed_deltas(&body, &vault);
+        assert!(!joined.contains("ada@example.com"), "{joined}");
+        assert!(joined.contains(&head), "{joined}");
+        assert!(joined.contains(&tail), "{joined}");
+        assert!(restore_chat(&joined, &vault).is_err(), "{joined}");
     }
 
     #[test]
