@@ -9,6 +9,9 @@ use std::sync::LazyLock;
 ///
 /// A trailing `h` or `h1` is held too, so a token split across chunks
 /// stays in one piece. `finish` releases whatever is left, complete or not.
+/// This buffer has no choice or tool index, so two chunks are always one
+/// lane. A host that still has the choice uses [`StreamLanes`]. The 0.1.14
+/// hold that waits for a second choice does not apply here.
 #[derive(Clone, Debug, Default)]
 pub struct HeldStream {
     buf: String,
@@ -653,7 +656,7 @@ fn restore_pending_parts(emitted: &mut [String], parts: &[String]) {
 #[cfg(test)]
 mod rest_edges {
     use super::{HeldStream, StreamDelta, StreamField, StreamLanes};
-    use crate::{shield_text, Glossary, Vault};
+    use crate::{shield_text, Glossary, Kind, Vault};
 
     fn email_parts(vault: &mut Vault) -> (String, String) {
         let (token, _) = shield_text(vault, &Glossary::empty(), "ada@example.com").unwrap();
@@ -689,6 +692,165 @@ mod rest_edges {
         let emit = held.push(&wide);
         assert_eq!(emit, wide);
         let _ = crate::token::find_h1("éh", 1);
+    }
+
+    #[test]
+    fn held_stream_restores_a_split_token_with_no_choice() {
+        let mut vault = Vault::new();
+        let (token, _) = shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let head = prefix(&token).to_string();
+        let tail = token[head.len()..].to_string();
+        let mut held = HeldStream::new();
+        let first = held.push_restore(&head, &vault);
+        assert!(first.is_empty(), "{first}");
+        let second = held.push_restore(&tail, &vault);
+        assert_eq!(second, "ada@example.com");
+        assert!(held.finish_restore(&vault).is_empty());
+    }
+
+    #[test]
+    fn held_stream_restores_every_kind_split_after_its_head() {
+        let payload = "AAAAAAAA";
+        for kind in [
+            Kind::Email,
+            Kind::Phone,
+            Kind::Card,
+            Kind::Sin,
+            Kind::Ramq,
+            Kind::Postal,
+            Kind::Address,
+            Kind::Birth,
+            Kind::Glossary,
+        ] {
+            let mut vault = Vault::new();
+            let surface = format!("value-{}", kind.as_str());
+            let token = vault
+                .issue_payload(kind, payload, surface.as_bytes())
+                .unwrap();
+            let head = format!("h1_{}_", kind.as_str());
+            assert!(token.starts_with(&head), "{kind:?} {token}");
+            let mut held = HeldStream::new();
+            let first = held.push_restore(&head, &vault);
+            assert!(first.is_empty(), "{kind:?} {first}");
+            let second = held.push_restore(&token[head.len()..], &vault);
+            assert_eq!(second, surface, "{kind:?}");
+            assert!(held.finish_restore(&vault).is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn held_stream_emits_prose_and_holds_the_token_that_follows() {
+        let mut vault = Vault::new();
+        let (token, _) = shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let head = prefix(&token);
+        let mut held = HeldStream::new();
+        let first = held.push_restore(&format!("See {head}"), &vault);
+        assert_eq!(first, "See ");
+        let second = held.push_restore(&token[head.len()..], &vault);
+        assert_eq!(second, "ada@example.com");
+        assert!(held.finish_restore(&vault).is_empty());
+    }
+
+    #[test]
+    fn held_stream_restores_a_token_split_into_three_pushes() {
+        let mut vault = Vault::new();
+        let (token, _) = shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let kind_at = "h1_".len();
+        let head_at = "h1_email_".len();
+        let mut held = HeldStream::new();
+        assert!(held.push_restore(&token[..kind_at], &vault).is_empty());
+        assert!(held
+            .push_restore(&token[kind_at..head_at], &vault)
+            .is_empty());
+        assert_eq!(
+            held.push_restore(&token[head_at..], &vault),
+            "ada@example.com"
+        );
+        assert!(held.finish_restore(&vault).is_empty());
+    }
+
+    #[test]
+    fn held_stream_restores_when_only_the_check_character_remains() {
+        let mut vault = Vault::new();
+        let (token, _) = shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let cut = token.len() - 1;
+        let mut held = HeldStream::new();
+        assert!(held.push_restore(&token[..cut], &vault).is_empty());
+        assert_eq!(held.push_restore(&token[cut..], &vault), "ada@example.com");
+        assert!(held.finish_restore(&vault).is_empty());
+    }
+
+    #[test]
+    fn held_stream_holds_the_next_prefix_after_a_finished_token() {
+        let mut vault = Vault::new();
+        let (ada, _) = shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let (bob, _) = shield_text(&mut vault, &Glossary::empty(), "bob@example.com").unwrap();
+        let head_at = "h1_email_".len();
+        let mut held = HeldStream::new();
+        assert!(held.push_restore(&ada[..head_at], &vault).is_empty());
+        let second = held.push_restore(&format!("{}{}", &ada[head_at..], &bob[..head_at]), &vault);
+        assert_eq!(second, "ada@example.com");
+        assert_eq!(
+            held.push_restore(&bob[head_at..], &vault),
+            "bob@example.com"
+        );
+        assert!(held.finish_restore(&vault).is_empty());
+    }
+
+    #[test]
+    fn held_stream_restores_a_postal_token_after_the_shared_phone_prefix() {
+        let mut vault = Vault::new();
+        let token = vault
+            .issue_payload(Kind::Postal, "AAAAAAAA", b"H2X 1Y4")
+            .unwrap();
+        let shared = "h1_p";
+        assert!(token.starts_with(shared), "{token}");
+        let mut held = HeldStream::new();
+        assert!(held.push_restore(shared, &vault).is_empty());
+        assert_eq!(held.push_restore(&token[shared.len()..], &vault), "H2X 1Y4");
+        assert!(held.finish_restore(&vault).is_empty());
+    }
+
+    #[test]
+    fn held_stream_releases_a_trailing_h_when_the_word_continues() {
+        let vault = Vault::new();
+        let mut held = HeldStream::new();
+        assert_eq!(held.push_restore("reac", &vault), "reac");
+        assert!(held.push_restore("h", &vault).is_empty());
+        assert_eq!(held.push_restore(" there", &vault), "h there");
+        assert!(held.finish_restore(&vault).is_empty());
+    }
+
+    #[test]
+    fn held_stream_returns_an_unfinished_prefix_from_finish_restore() {
+        let mut vault = Vault::new();
+        let (token, _) = shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let head = prefix(&token).to_string();
+        let mut held = HeldStream::new();
+        assert!(held.push_restore(&head, &vault).is_empty());
+        assert_eq!(held.finish_restore(&vault), head);
+    }
+
+    #[test]
+    fn held_stream_keeps_a_prefix_across_an_empty_push() {
+        let mut vault = Vault::new();
+        let (token, _) = shield_text(&mut vault, &Glossary::empty(), "ada@example.com").unwrap();
+        let head = prefix(&token).to_string();
+        let tail = token[head.len()..].to_string();
+        let mut held = HeldStream::new();
+        assert!(held.push_restore(&head, &vault).is_empty());
+        assert!(held.push_restore("", &vault).is_empty());
+        assert_eq!(held.push_restore(&tail, &vault), "ada@example.com");
+        assert!(held.finish_restore(&vault).is_empty());
+    }
+
+    #[test]
+    fn held_stream_releases_a_secret_mark_split_across_pushes() {
+        let vault = Vault::new();
+        let mut held = HeldStream::new();
+        assert!(held.push_restore("h1_sec", &vault).is_empty());
+        assert_eq!(held.push_restore("ret next", &vault), "h1_secret next");
+        assert!(held.finish_restore(&vault).is_empty());
     }
 
     #[test]
