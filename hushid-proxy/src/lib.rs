@@ -1519,6 +1519,13 @@ pub fn spawn_upstream(body: &'static [u8]) -> std::io::Result<String> {
     Ok(format!("http://127.0.0.1:{port}"))
 }
 
+fn mcp_input_schema(text: &str) -> String {
+    format!(
+        r#"{{"type":"object","properties":{{"session":{{"type":"string","description":"Session name. Letters, digits, underscore, and hyphen, at most 64 characters."}},"text":{{"type":"string","description":"{text}"}}}},"required":["session","text"]}}"#,
+        text = text,
+    )
+}
+
 /// One MCP JSON-RPC message. `session` selects the vault file.
 pub fn mcp_message(vault_dir: &Path, glossary: &Glossary, message: &str) -> Option<String> {
     let id = json_raw_field(message, "id");
@@ -1536,7 +1543,11 @@ pub fn mcp_message(vault_dir: &Path, glossary: &Glossary, message: &str) -> Opti
             env!("CARGO_PKG_VERSION")
         )
     } else if method == "tools/list" {
-        r#"{"tools":[{"name":"shield","description":"Replace recognized identifiers.","inputSchema":{"type":"object"}},{"name":"restore","description":"Copy original bytes back for tokens this vault issued.","inputSchema":{"type":"object"}}]}"#.to_string()
+        format!(
+            r#"{{"tools":[{{"name":"shield","description":"Replace recognized identifiers.","inputSchema":{shield}}},{{"name":"restore","description":"Copy original bytes back for tokens this vault issued.","inputSchema":{restore}}}]}}"#,
+            shield = mcp_input_schema("Text to scan."),
+            restore = mcp_input_schema("Text that may contain tokens this vault issued."),
+        )
     } else if method == "tools/call" {
         let params = json_object_field(message, "params").unwrap_or("");
         let name = match json_string_field(params, "name") {
@@ -4332,6 +4343,11 @@ mod coverage_edges {
         )
         .unwrap();
         assert!(listed.contains("shield"), "{listed}");
+        assert_eq!(
+            listed.matches(r#""required":["session","text"]"#).count(),
+            2,
+            "{listed}"
+        );
         let tool = mcp_message(
             &dir,
             &glossary,
