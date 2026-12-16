@@ -12,6 +12,19 @@ fn base_vault() -> Vault {
 }
 
 #[test]
+fn a_leading_bom_is_not_sent_upstream() {
+    let mut vault = base_vault();
+    let body = "\u{feff}{\"messages\":[{\"role\":\"user\",\"content\":\"ada@example.com\"}]}";
+    let shielded = shield_chat(body, &mut vault, &Glossary::empty()).unwrap();
+    assert!(!shielded.starts_with('\u{feff}'), "{shielded:?}");
+    assert!(!shielded.contains("ada@example.com"), "{shielded}");
+    assert!(shielded.contains("h1_email_"), "{shielded}");
+    let restored = restore_chat(&shielded, &vault).unwrap();
+    assert!(restored.contains("ada@example.com"), "{restored}");
+    assert!(!restored.starts_with('\u{feff}'), "{restored:?}");
+}
+
+#[test]
 fn chat_json_shields_and_restores() {
     let mut vault = base_vault();
     let body = r#"{"messages":[{"role":"user","content":"ada@example.com"}]}"#;
