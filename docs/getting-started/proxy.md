@@ -8,6 +8,26 @@ cargo run -p hushid-proxy -- --upstream URL --vault-dir DIR
 
 `--glossary FILE` is optional. `HUSHID_VAULT_DIR` and `HUSHID_GLOSSARY` are the same settings as environment variables.
 
+One local session, from the workspace root:
+
+```text
+cargo run -p hushid-proxy -- --upstream http://127.0.0.1:8080 --vault-dir ./vault
+```
+
+```bash
+curl -sS http://127.0.0.1:8078/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'X-Hushid-Session: demo' \
+  -H 'Authorization: Bearer YOUR_UPSTREAM_KEY' \
+  -d '{"model":"local","messages":[{"role":"user","content":"Write ada@example.com about Tuesday."}]}'
+```
+
+A host with no path, including `http://127.0.0.1:8080`, is posted to `/v1/chat/completions` on that host and that port. `https://api.openai.com/v1` is a second example. That path ends in `/v1`, so the post is still `/v1/chat/completions`, and the port is 443 because the URL names none.
+
+The status code is the upstream code. The reason is kept when it is non-empty, at most 80 bytes, and free of ASCII controls. Otherwise the proxy substitutes `OK`, `Bad Request`, `Not Found`, `Error`, or `Bad Gateway` for 200, 400, 404, 500, and 502, and `Error` for every other code, including 429. The content type is kept only when the upstream names a safe one.
+
+The proxy forwards `Authorization` when the caller set it. It forwards no other caller header. It does not send X-Hushid-Session upstream.
+
 The only path is `POST /v1/chat/completions`. The body is read up to 1 MiB. A redirect is not followed. The proxy does not forward the body until the request has been read.
 
 | What happened | Response |

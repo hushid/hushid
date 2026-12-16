@@ -895,6 +895,23 @@ fn install_snippet_tracks_the_0_1_line() {
     }
 }
 
+#[test]
+fn the_chat_proxy_page_has_the_sample_and_the_forwarding_limits() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = fs::read_to_string(root.join("docs/getting-started/proxy.md")).unwrap();
+    for phrase in [
+        "X-Hushid-Session: demo",
+        "Write ada@example.com about Tuesday.",
+        "A fragment is dropped",
+        "at most 80 bytes",
+        "forwards no other caller header",
+        "does not send X-Hushid-Session upstream",
+    ] {
+        assert!(text.contains(phrase), "{phrase} missing from proxy page");
+    }
+    assert!(!text.contains("keeps the upstream content type and the status reason"));
+}
+
 fn card_tokens(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = text;
