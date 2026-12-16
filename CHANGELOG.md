@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.15](https://github.com/hushid/hushid/compare/hushid-v0.1.14...hushid-v0.1.15) (2026-12-16)
+
+
+### Bug Fixes
+
+* drop a leading BOM before a chat body is forwarded ([#328](https://github.com/hushid/hushid/issues/328)) ([6e96bab](https://github.com/hushid/hushid/commit/6e96babc2823da1dce9dc2731db7f5e951d026ee))
+* name the MCP shield and restore arguments ([#326](https://github.com/hushid/hushid/issues/326)) ([cbdad60](https://github.com/hushid/hushid/commit/cbdad60146e4fafc7bc207a5a34c30efb6e42e68))
+* refuse an upstream URL whose port is not a number ([#329](https://github.com/hushid/hushid/issues/329)) ([9baa2d4](https://github.com/hushid/hushid/commit/9baa2d45344453867fd5cda487ebf276b04f1be7))
+
 ## [0.1.14](https://github.com/hushid/hushid/compare/hushid-v0.1.13...hushid-v0.1.14) (2026-12-03)
 
 
