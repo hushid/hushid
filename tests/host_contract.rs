@@ -912,6 +912,50 @@ fn the_chat_proxy_page_has_the_sample_and_the_forwarding_limits() {
     assert!(!text.contains("keeps the upstream content type and the status reason"));
 }
 
+#[test]
+fn the_readme_leads_with_one_chat_request() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = fs::read_to_string(root.join("README.md")).unwrap();
+    let lower = text.to_ascii_lowercase();
+    for phrase in [
+        "brand/ember.svg",
+        "hushid = \"0.1\"",
+        "X-Hushid-Session: demo",
+        "/v1/chat/completions",
+        "Write ada@example.com about Tuesday.",
+        "h1_secret",
+        "glossary/popular-names.txt",
+        "shield_text",
+        "restore_write",
+        "127.0.0.1:8078",
+        "https://www.bestpractices.dev/projects/16867/badge",
+        "https://api.securityscorecards.dev/projects/github.com/hushid/hushid/badge",
+        "https://hushid.github.io/hushid/",
+        "https://docs.rs/hushid",
+        "A host with no path",
+        "drops tokens already issued",
+        "under a new token",
+        "fossa.yml",
+        "event=push",
+    ] {
+        assert!(text.contains(phrase), "{phrase} missing from README");
+    }
+    for phrase in [
+        "hushid = \"0.1.",
+        "A fragment is dropped",
+        "A JSON number of 13 to 19 digits",
+        "On a case-insensitive volume",
+        "A UTF-8 BOM",
+        "later reply cannot copy the address back",
+        "keeps the upstream content type and the status reason",
+    ] {
+        assert!(!text.contains(phrase), "{phrase} still on the README");
+    }
+    for phrase in ["anonym", "law 25", "law25", "private mode"] {
+        assert!(!lower.contains(phrase), "{phrase} still on the README");
+    }
+}
+
 fn card_tokens(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = text;
