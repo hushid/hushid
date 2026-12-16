@@ -4,6 +4,19 @@
 
 # Hushid
 
+[![CI](https://github.com/hushid/hushid/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hushid/hushid/actions/workflows/ci.yml)
+[![Security](https://github.com/hushid/hushid/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/hushid/hushid/actions/workflows/security.yml)
+[![Coverage](https://github.com/hushid/hushid/actions/workflows/coverage.yml/badge.svg?branch=main)](https://github.com/hushid/hushid/actions/workflows/coverage.yml)
+[![Release](https://img.shields.io/github/v/release/hushid/hushid?logo=github&sort=semver)](https://github.com/hushid/hushid/releases/latest)
+[![crates.io](https://img.shields.io/crates/v/hushid)](https://crates.io/crates/hushid)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
+
+[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/hushid/hushid/badge)](https://securityscorecards.dev/viewer/?uri=github.com/hushid/hushid)
+[![FOSSA Status](https://github.com/hushid/hushid/actions/workflows/fossa.yml/badge.svg?event=push)](https://github.com/hushid/hushid/actions/workflows/fossa.yml)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16867/badge)](https://www.bestpractices.dev/projects/16867)
+[![Docs](https://img.shields.io/badge/docs-hushid.github.io-blue)](https://hushid.github.io/hushid/)
+[![docs.rs](https://img.shields.io/docsrs/hushid)](https://docs.rs/hushid)
+
 Send a chat request to a local proxy. The upstream receives a typed token instead of a direct identifier this crate recognized, such as an email or a payment card. Where the reply quotes that token, you see the original again.
 
 Text no detector recognizes stays as written. A secret-shaped value becomes `h1_secret` and is not stored, so it does not come back.
@@ -108,21 +121,6 @@ Frame rules and tool errors are on the [MCP](https://hushid.github.io/hushid/get
 - [Vault](https://hushid.github.io/hushid/vault.html) covers the session file.
 - [Host](https://hushid.github.io/hushid/host.html) covers tool-call judgment.
 - [Install](https://hushid.github.io/hushid/getting-started/install.html) repeats the crate line above.
-
-## Status
-
-[![CI](https://github.com/hushid/hushid/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hushid/hushid/actions/workflows/ci.yml)
-[![Security](https://github.com/hushid/hushid/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/hushid/hushid/actions/workflows/security.yml)
-[![Coverage](https://github.com/hushid/hushid/actions/workflows/coverage.yml/badge.svg?branch=main)](https://github.com/hushid/hushid/actions/workflows/coverage.yml)
-[![Release](https://img.shields.io/github/v/release/hushid/hushid?logo=github&sort=semver)](https://github.com/hushid/hushid/releases/latest)
-[![crates.io](https://img.shields.io/crates/v/hushid)](https://crates.io/crates/hushid)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
-
-[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/hushid/hushid/badge)](https://securityscorecards.dev/viewer/?uri=github.com/hushid/hushid)
-[![FOSSA Status](https://github.com/hushid/hushid/actions/workflows/fossa.yml/badge.svg?event=push)](https://github.com/hushid/hushid/actions/workflows/fossa.yml)
-[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16867/badge)](https://www.bestpractices.dev/projects/16867)
-[![Docs](https://img.shields.io/badge/docs-hushid.github.io-blue)](https://hushid.github.io/hushid/)
-[![docs.rs](https://img.shields.io/docsrs/hushid)](https://docs.rs/hushid)
 
 ## Security
 

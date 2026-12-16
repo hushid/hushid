@@ -954,6 +954,10 @@ fn the_readme_leads_with_one_chat_request() {
     for phrase in ["anonym", "law 25", "law25", "private mode"] {
         assert!(!lower.contains(phrase), "{phrase} still on the README");
     }
+    let badges = text.find("[![CI]").expect("CI badge");
+    let pitch = text.find("Send a chat request").expect("pitch");
+    assert!(badges < pitch, "status badges sit under the title");
+    assert!(!text.contains("## Status"));
 }
 
 fn card_tokens(text: &str) -> Vec<String> {
