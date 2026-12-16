@@ -1213,7 +1213,8 @@ fn host_with_port(hostport: &str, default_port: u16) -> Result<String, ProxyErro
         return Ok(format!("[{host}]:{default_port}"));
     }
     if let Some((host, port)) = hostport.rsplit_once(':') {
-        if !host.is_empty() && parse_port(port).is_ok() {
+        if !host.is_empty() {
+            parse_port(port)?;
             return Ok(hostport.to_string());
         }
     }
@@ -2333,7 +2334,7 @@ mod coverage_edges {
             completions_url("http://[::1]").unwrap(),
             "http://[::1]:80/v1/chat/completions"
         );
-        assert!(completions_url("http://example.com:not-a-port").is_ok());
+        assert!(completions_url("http://example.com:not-a-port").is_err());
         assert_eq!(tls_dns_name("user@host:443").unwrap(), "host");
         assert_eq!(tls_dns_name("[::1]:443").unwrap(), "::1");
         assert_eq!(tls_dns_name("[::1]").unwrap(), "::1");
