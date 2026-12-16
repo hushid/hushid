@@ -82,6 +82,9 @@ pub fn shield_chat(
     vault: &mut Vault,
     glossary: &Glossary,
 ) -> Result<String, JsonError> {
+    // Notepad writes a UTF-8 BOM in front of a JSON file. The email is
+    // still recognized, and the mark would make the upstream body invalid.
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     let (out, _) = hushid::shield_json_strings(vault, glossary, body)?;
     Ok(out)
 }
