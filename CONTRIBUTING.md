@@ -28,4 +28,6 @@ cargo deny check
 
 CI also runs the `token` and `json_restore` fuzz targets on nightly for 10 seconds each. Locally, put nightly first on `PATH`, then `cargo fuzz run token -- -max_total_time=10` and the same for `json_restore`.
 
+Pull requests also run `actionlint -color`, `zizmor --persona=regular --min-severity=medium .github/workflows`, and a check that Cargo.toml still has `rust-version = "1.87"`. CodeQL and coverage run in their own workflows.
+
 A vulnerability report goes through [GitHub security advisories](https://github.com/hushid/hushid/security/advisories/new), not a public issue. See [SECURITY.md](SECURITY.md).

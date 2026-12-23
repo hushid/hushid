@@ -155,6 +155,8 @@ mod tests {
         assert!(!acceptable("12a", "12b"));
         assert!(acceptable("Ada", "Bea"));
         assert!(matches!(mint(Kind::Phone, ""), Err(TokenError::Payload)));
-        assert!(mint(Kind::Email, "ada@example.com").is_ok());
+        let stand_in = mint(Kind::Email, "ada@example.com").expect("email stand-in");
+        assert_ne!(stand_in, "ada@example.com");
+        assert!(acceptable("ada@example.com", &stand_in));
     }
 }
