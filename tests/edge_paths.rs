@@ -97,7 +97,9 @@ fn json_escapes_round_trip_and_a_long_prefix_stays_a_prefix() {
     let (out, audit) = shield_json_strings(&mut vault, &Glossary::empty(), &wide).unwrap();
     assert_eq!(audit.email, 1, "{out}");
     let exact = format!("{}\"a\"", " ".repeat(95));
-    assert!(shield_json_strings(&mut vault, &Glossary::empty(), &exact).is_ok());
+    let (kept, _) = shield_json_strings(&mut vault, &Glossary::empty(), &exact)
+        .expect("a non-hit string is copied");
+    assert_eq!(kept, exact);
 
     assert_eq!(
         JsonError::Syntax { at: 4 }.to_string(),
